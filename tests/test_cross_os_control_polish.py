@@ -234,6 +234,44 @@ class TestCrossOSControlPolish(unittest.TestCase):
         self.assertNotIn("IOS-CACHE-1", adapter._ddi_mounted)
         self.assertNotIn("IOS-CACHE-1", adapter._wda_bundle_cache)
 
+    def test_ios_adapter_cleans_up_hung_wda_proc_on_connect_failure(self):
+        import os
+        import tempfile
+
+        from utils.app_errors import AppError, ErrorCode
+
+        adapter = IOSAdapter({"IOS_USE_GOIOS": "1", "IOS_GOIOS_TUNNEL": "0"})
+        udid = "IOS-HUNG-WDA-1"
+        state.devices[udid] = MobileDevice(udid=udid, platform="ios", source="ios")
+        adapter.port_forward = MagicMock()
+        adapter.port_forward.start_forward.return_value = MagicMock(local_port=18101)
+        ctrl_bad = MagicMock()
+        ctrl_bad.health_check.return_value = False
+        adapter._controller = MagicMock(return_value=ctrl_bad)  # type: ignore[method-assign]
+        adapter._bring_up_wda = MagicMock()  # type: ignore[method-assign]
+
+        fd, log_path = tempfile.mkstemp(prefix="test_goios_wda_", suffix=".log")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("authorized: true\nhung waiting for harness\n")
+            hung_proc = MagicMock()
+            hung_proc.poll.return_value = None
+            hung_proc._goios_log = log_path
+            adapter._wda_procs[udid] = hung_proc
+
+            with self.assertRaises(AppError) as ctx:
+                adapter._connect_unlocked(udid)
+
+            self.assertEqual(ctx.exception.code, ErrorCode.WDA_NOT_RUNNING)
+            self.assertIn("hung waiting for harness", ctx.exception.detail["runwda_output"])
+            hung_proc.terminate.assert_called_once()
+            hung_proc.wait.assert_called_once_with(timeout=2)
+            self.assertNotIn(udid, adapter._wda_procs)
+            self.assertFalse(os.path.exists(log_path))
+        finally:
+            if os.path.exists(log_path):
+                os.remove(log_path)
+
     def test_mount_ddi_skips_subprocess_when_already_mounted_inproc(self):
         adapter = IOSAdapter({"IOS_USE_GOIOS": "1", "IOS_GOIOS_TUNNEL": "0"})
         adapter.goios = MagicMock()

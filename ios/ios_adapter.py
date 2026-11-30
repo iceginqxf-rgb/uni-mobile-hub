@@ -148,6 +148,7 @@ class IOSAdapter:
                 self._ddi_mounted.discard(udid)
                 self._wda_bundle_cache.pop(udid, None)
                 out = self._wda_launch_output(udid)
+                self._cleanup_failed_wda_proc(udid)
                 if out:
                     _log.warning("runwda output for %s:\n%s", udid, out)
                 msg = (
@@ -372,6 +373,24 @@ class IOSAdapter:
             _log.info("WDA not answering; auto-launching via pymobiledevice3 for %s", udid)
             self.wda_launcher.launch(udid)
             self._poll_wda(udid, controller, launch_timeout, lambda: self.wda_launcher.process_for(udid))
+
+    def _cleanup_failed_wda_proc(self, udid: str) -> None:
+        """Terminate and remove any stale WDA launcher after a failed connect."""
+        proc = self._wda_procs.pop(udid, None)
+        if proc is not None:
+            if proc.poll() is None:
+                with suppress(Exception):
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+            log_path = getattr(proc, "_goios_log", None)
+            if log_path:
+                with suppress(OSError):
+                    os.remove(log_path)
+        if self.auto_launch_wda:
+            self.wda_launcher.stop(udid)
 
     def _wda_launch_output(self, udid: str) -> str:
         """Tail of the runwda launcher's captured stdout/stderr (the reason it
