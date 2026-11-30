@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import inspect
 import threading
 import time
-from typing import Any, Optional
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Optional
 
 from utils.logging_setup import get_logger
 
@@ -103,12 +105,72 @@ def parse_sysmon_memory(
     return {"used": used_bytes, "total": total_bytes}
 
 
+def _is_ios17_plus(udid: str) -> Optional[bool]:
+    """Return True for iOS 17+, False for iOS < 17, or None if unknown."""
+    try:
+        from services.runtime_state import state
+
+        dev = state.get_device(udid)
+        ver = str(getattr(dev, "ios_version", "") or getattr(dev, "os_version", "") or "").strip()
+        if not ver:
+            return None
+        major = int(ver.split(".", 1)[0])
+        return major >= 17
+    except Exception:
+        return None
+
+
+@asynccontextmanager
+async def _open_dvt(udid: str) -> AsyncIterator[Any]:
+    """Yield an active DvtProvider using UserspaceRsdTunnel (iOS 17+) or usbmux (iOS < 17)."""
+    from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
+
+    async def _close_lockdown(ld: Any) -> None:
+        try:
+            res = ld.close()
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            pass
+
+    ios17 = _is_ios17_plus(udid)
+    if ios17 is False:
+        from pymobiledevice3.lockdown import create_using_usbmux
+
+        ld = await create_using_usbmux(serial=udid, autopair=False)
+        try:
+            async with DvtProvider(ld) as dvt:
+                yield dvt
+        finally:
+            await _close_lockdown(ld)
+        return
+
+    from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
+
+    try:
+        async with UserspaceRsdTunnel(serial=udid, autopair=False) as rsd:
+            async with DvtProvider(rsd) as dvt:
+                yield dvt
+                return
+    except Exception:
+        if ios17 is True:
+            raise
+    from pymobiledevice3.lockdown import create_using_usbmux
+
+    ld = await create_using_usbmux(serial=udid, autopair=False)
+    try:
+        async with DvtProvider(ld) as dvt:
+            yield dvt
+    finally:
+        await _close_lockdown(ld)
+
+
 def collect_memory_info(
     udid: str,
     timeout: float = 4.0,
     use_cache: bool = True,
 ) -> Optional[dict[str, int]]:
-    """Return live RAM ``{used, total}`` in bytes for an iOS 17+ device."""
+    """Return live RAM ``{used, total}`` in bytes for an iOS device."""
     now = time.monotonic()
     if use_cache:
         cached = _MEM_CACHE.get(udid)
@@ -116,25 +178,22 @@ def collect_memory_info(
             return dict(cached[1])
 
     async def _fetch() -> Optional[dict[str, int]]:
-        from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
         from pymobiledevice3.services.dvt.instruments.device_info import DeviceInfo
-        from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
         from pymobiledevice3.services.dvt.instruments.sysmontap import Sysmontap
 
         async with asyncio.timeout(timeout):
-            async with UserspaceRsdTunnel(serial=udid, autopair=False) as rsd:
-                async with DvtProvider(rsd) as dvt:
-                    async with DeviceInfo(dvt) as di:
-                        sys_attrs = list(await di.sysmon_system_attributes())
-                    # Sysmontap requires a non-empty process attribute list to yield samples.
-                    sysmon = Sysmontap(dvt, ["pid"], sys_attrs, interval_ms=500)
-                    async with sysmon:
-                        for _ in range(10):
-                            raw = await sysmon.channel.receive_plist()
-                            items = raw if isinstance(raw, list) else [raw]
-                            for item in items:
-                                if isinstance(item, dict) and "System" in item:
-                                    return parse_sysmon_memory(sys_attrs, item["System"])
+            async with _open_dvt(udid) as dvt:
+                async with DeviceInfo(dvt) as di:
+                    sys_attrs = list(await di.sysmon_system_attributes())
+                # Sysmontap requires a non-empty process attribute list to yield samples.
+                sysmon = Sysmontap(dvt, ["pid"], sys_attrs, interval_ms=500)
+                async with sysmon:
+                    for _ in range(10):
+                        raw = await sysmon.channel.receive_plist()
+                        items = raw if isinstance(raw, list) else [raw]
+                        for item in items:
+                            if isinstance(item, dict) and "System" in item:
+                                return parse_sysmon_memory(sys_attrs, item["System"])
         return None
 
     with _udid_lock(udid):
@@ -230,15 +289,12 @@ def list_running_apps(
     """Return running switchable applications on an iOS 17+ device via DVT proclist."""
 
     async def _fetch() -> list[dict[str, Any]]:
-        from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
         from pymobiledevice3.services.dvt.instruments.device_info import DeviceInfo
-        from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
 
         async with asyncio.timeout(timeout):
-            async with UserspaceRsdTunnel(serial=udid, autopair=False) as rsd:
-                async with DvtProvider(rsd) as dvt:
-                    async with DeviceInfo(dvt) as di:
-                        return list(await di.proclist())
+            async with _open_dvt(udid) as dvt:
+                async with DeviceInfo(dvt) as di:
+                    return list(await di.proclist())
 
     with _udid_lock(udid):
         try:

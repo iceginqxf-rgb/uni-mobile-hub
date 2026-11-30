@@ -225,3 +225,70 @@ def test_webrtc_dispatch_touch_and_scroll_scale_to_scrcpy_resolution(monkeypatch
     assert events[3] == ("scroll", 243, 540, 0.0, -900.0)
     assert events[4] == ("touch", 243, 540, 0)
     assert events[5] == ("touch", 243, 540, 1)
+
+
+def test_adb_client_collect_info_full_and_degraded(monkeypatch):
+    from android.adb_client import AdbClient
+
+    monkeypatch.setattr("android.adb_client.shutil.which", lambda name: "/usr/bin/adb" if name == "adb" else None)
+    adb = AdbClient()
+    monkeypatch.setattr(
+        adb,
+        "_read_meta",
+        lambda _s: {
+            "name": "Test Android Phone",
+            "model": "TEST-M1",
+            "os_version": "16",
+            "width": 1080,
+            "height": 2400,
+            "has_adbkeyboard": True,
+        },
+    )
+    monkeypatch.setattr(adb, "get_screen_size", lambda _s: (1080, 2400))
+
+    sample = "\n===FIELD===\n".join(
+        [
+            "TestVendor",
+            "arm64-v8a",
+            "BUILD.2026.01",
+            "36",
+            "Physical density: 440",
+            "SOC-9000|platform0|hw0",
+            "devcode|board0",
+            "ANDROID-TEST-SER01",
+            "zh-CN|en-US",
+            "Asia/Shanghai",
+            "  status: 5\n  level: 88\n  temperature: 325",
+            "/dev/block/dm-0 100000000 35000000 65000000 35% /data",
+            "MemTotal:        8000000 kB\nMemAvailable:    3000000 kB",
+            "    inet 192.0.2.42/24 brd 192.0.2.255 scope global wlan0",
+            'Wifi is connected to "LabWiFi"\nWifiInfo: SSID: "LabWiFi", MAC: 02:11:22:33:44:55, IP: /192.0.2.42',
+            "",
+        ]
+    )
+    monkeypatch.setattr(adb, "shell", lambda _s, _cmd, timeout=6: sample)
+    info = adb.collect_info("ANDROID-TEST-01")
+
+    assert info["battery"] == {"level": 88, "charging": True, "temp_c": 32.5}
+    assert info["storage"] == {"used": 35_000_000 * 1024, "total": 100_000_000 * 1024}
+    assert info["memory"] == {"used": 5_000_000 * 1024, "total": 8_000_000 * 1024}
+    assert info["density_dpi"] == 440
+    assert info["cpu_arch"] == "API 36 · arm64-v8a"
+    assert info["soc"] == "SOC-9000"
+    assert info["model_number"] == "TEST-M1"
+    assert info["hardware_model"] == "devcode"
+    assert info["serial"] == "ANDROID-TEST-SER01"
+    assert info["region"] == "zh-CN"
+    assert info["timezone"] == "Asia/Shanghai"
+    assert info["ip_address"] == "192.0.2.42"
+    assert info["wifi_ssid"] == "LabWiFi"
+    assert info["wifi_mac"] == "02:11:22:33:44:55"
+
+    # Degraded empty shell output still returns core device info without crashing
+    monkeypatch.setattr(adb, "shell", lambda _s, _cmd, timeout=6: "")
+    minimal = adb.collect_info("ANDROID-TEST-01")
+    assert minimal["udid"] == "ANDROID-TEST-01"
+    assert minimal["resolution"] == {"w": 1080, "h": 2400}
+    assert "storage" not in minimal
+    assert "memory" not in minimal
+    assert "battery" not in minimal

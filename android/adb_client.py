@@ -409,45 +409,176 @@ class AdbClient:
             bufsize=1,
         )
 
+    @staticmethod
+    def _first_non_empty(raw: str) -> str:
+        for item in raw.split("|"):
+            val = item.strip()
+            if val and val.lower() not in ("unknown", "null", "none"):
+                return val
+        return ""
+
+    @staticmethod
+    def _parse_density_dpi(raw: str) -> Optional[int]:
+        physical: Optional[int] = None
+        override: Optional[int] = None
+        for line in raw.splitlines():
+            m = re.search(r"(\d+)", line)
+            if not m:
+                continue
+            val = int(m.group(1))
+            low = line.lower()
+            if "override" in low:
+                override = val
+            elif "physical" in low or physical is None:
+                physical = val
+        return override if override is not None else physical
+
+    @staticmethod
+    def _parse_storage_df(raw: str) -> Optional[dict]:
+        for line in reversed(raw.splitlines()):
+            cols = line.split()
+            if len(cols) >= 4:
+                nums = [int(c) for c in cols[1:4] if c.isdigit()]
+                if len(nums) == 3 and nums[0] > 0:
+                    total_b = nums[0] * 1024
+                    used_b = min(total_b, max(0, nums[1] * 1024))
+                    return {"used": used_b, "total": total_b}
+        return None
+
+    @staticmethod
+    def _parse_meminfo(raw: str) -> Optional[dict]:
+        vals: Dict[str, int] = {}
+        for line in raw.splitlines():
+            m = re.match(r"^(MemTotal|MemAvailable|MemFree):\s*(\d+)\s*kB", line.strip())
+            if m:
+                vals[m.group(1)] = int(m.group(2))
+        total_kb = vals.get("MemTotal")
+        avail_kb = vals.get("MemAvailable", vals.get("MemFree"))
+        if total_kb and total_kb > 0 and avail_kb is not None:
+            total_b = total_kb * 1024
+            used_b = min(total_b, max(0, (total_kb - avail_kb) * 1024))
+            return {"used": used_b, "total": total_b}
+        return None
+
     def collect_info(self, serial: str) -> dict:
         meta = self._read_meta(serial)
         w, h = self.get_screen_size(serial)
+        sep = "===FIELD==="
         script = (
-            "getprop ro.product.manufacturer 2>/dev/null; echo '---';"
-            "getprop ro.product.cpu.abi 2>/dev/null; echo '---';"
-            "getprop ro.build.display.id 2>/dev/null; echo '---';"
-            "dumpsys battery 2>/dev/null | grep -E 'level:|status:' | head -n 4"
+            f"getprop ro.product.manufacturer 2>/dev/null; echo '{sep}';"
+            f"getprop ro.product.cpu.abi 2>/dev/null; echo '{sep}';"
+            f"getprop ro.build.display.id 2>/dev/null; echo '{sep}';"
+            f"getprop ro.build.version.sdk 2>/dev/null; echo '{sep}';"
+            f"wm density 2>/dev/null; echo '{sep}';"
+            f"printf '%s|%s|%s\\n' \"$(getprop ro.soc.model 2>/dev/null)\" \"$(getprop ro.board.platform 2>/dev/null)\" \"$(getprop ro.hardware 2>/dev/null)\"; echo '{sep}';"
+            f"printf '%s|%s\\n' \"$(getprop ro.product.device 2>/dev/null)\" \"$(getprop ro.product.board 2>/dev/null)\"; echo '{sep}';"
+            f"getprop ro.serialno 2>/dev/null; echo '{sep}';"
+            f"printf '%s|%s\\n' \"$(getprop persist.sys.locale 2>/dev/null)\" \"$(getprop ro.product.locale 2>/dev/null)\"; echo '{sep}';"
+            f"getprop persist.sys.timezone 2>/dev/null; echo '{sep}';"
+            f"dumpsys battery 2>/dev/null | grep -E 'level:|status:|temperature:' | head -n 6; echo '{sep}';"
+            f"df -k /data 2>/dev/null | tail -n 1; echo '{sep}';"
+            f"grep -E '^(MemTotal|MemAvailable|MemFree):' /proc/meminfo 2>/dev/null; echo '{sep}';"
+            f"ip -4 addr show wlan0 2>/dev/null | grep inet | head -n 1; echo '{sep}';"
+            f"cmd wifi status 2>/dev/null | head -n 5; echo '{sep}';"
+            f"ip link show wlan0 2>/dev/null | grep link/ether | head -n 1"
         )
         out = ""
         try:
-            out = self.shell(serial, script, timeout=5)
+            out = self.shell(serial, script, timeout=6)
         except AppError:
             out = ""
-        parts = [p.strip() for p in out.split("---")]
-        while len(parts) < 4:
-            parts.append("")
-        mfr, abi, build, batt_raw = parts[:4]
+        if sep in out:
+            parts = [p.strip() for p in out.split(sep)]
+            while len(parts) < 16:
+                parts.append("")
+            (
+                mfr,
+                abi,
+                build,
+                sdk,
+                density_raw,
+                soc_raw,
+                hw_raw,
+                serialno,
+                locale_raw,
+                tz,
+                batt_raw,
+                df_raw,
+                mem_raw,
+                ip_raw,
+                wifi_raw,
+                link_raw,
+            ) = parts[:16]
+        else:
+            legacy = [p.strip() for p in out.split("---")]
+            while len(legacy) < 4:
+                legacy.append("")
+            mfr, abi, build, batt_raw = legacy[:4]
+            sdk = density_raw = soc_raw = hw_raw = serialno = locale_raw = tz = ""
+            df_raw = mem_raw = ip_raw = wifi_raw = link_raw = ""
+
+        cpu_arch = f"API {sdk} · {abi}" if (sdk and abi) else (abi or (f"API {sdk}" if sdk else ""))
         info: dict = {
             "udid": serial,
             "platform": "android",
             "name": meta.get("name") or serial,
             "marketing": meta.get("name") or serial,
             "product_type": meta.get("model") or "",
+            "model_number": meta.get("model") or "",
             "os_version": meta.get("os_version") or "",
             "manufacturer": mfr,
-            "cpu_arch": abi,
+            "cpu_arch": cpu_arch,
             "build": build,
+            "soc": self._first_non_empty(soc_raw),
+            "hardware_model": self._first_non_empty(hw_raw),
+            "serial": serialno or serial,
+            "region": self._first_non_empty(locale_raw),
+            "timezone": tz,
             "connection": "ssh-adb" if self.ssh_host else "usb",
             "resolution": {"w": w, "h": h},
             "has_adbkeyboard": bool(meta.get("has_adbkeyboard")),
         }
+
+        dpi = self._parse_density_dpi(density_raw)
+        if dpi:
+            info["density_dpi"] = dpi
+
         lvl_m = re.search(r"level:\s*(\d+)", batt_raw)
         if lvl_m:
             st_m = re.search(r"status:\s*(\d+)", batt_raw)
-            info["battery"] = {
+            batt: dict = {
                 "level": int(lvl_m.group(1)),
                 "charging": bool(st_m and int(st_m.group(1)) in (2, 5)),
             }
+            temp_m = re.search(r"temperature:\s*(\d+)", batt_raw)
+            if temp_m and int(temp_m.group(1)) > 0:
+                batt["temp_c"] = round(int(temp_m.group(1)) / 10.0, 1)
+            info["battery"] = batt
+
+        storage = self._parse_storage_df(df_raw)
+        if storage:
+            info["storage"] = storage
+
+        memory = self._parse_meminfo(mem_raw)
+        if memory:
+            info["memory"] = memory
+
+        ip_m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", ip_raw) or re.search(
+            r"IP:\s*/?(\d+\.\d+\.\d+\.\d+)", wifi_raw
+        )
+        if ip_m:
+            info["ip_address"] = ip_m.group(1)
+
+        ssid_m = re.search(r'SSID:\s*"([^"]+)"', wifi_raw)
+        if ssid_m and ssid_m.group(1).lower() not in ("<unknown ssid>", "none"):
+            info["wifi_ssid"] = ssid_m.group(1)
+
+        mac_m = re.search(r"MAC:\s*([0-9a-fA-F:]{17})", wifi_raw) or re.search(
+            r"link/ether\s+([0-9a-fA-F:]{17})", link_raw
+        )
+        if mac_m and mac_m.group(1).lower() != "02:00:00:00:00:00":
+            info["wifi_mac"] = mac_m.group(1).lower()
+
         return info
 
     @staticmethod

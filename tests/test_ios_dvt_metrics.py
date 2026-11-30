@@ -137,3 +137,56 @@ class TestIosDvtMetrics(unittest.TestCase):
                     foreground_bundle_id="com.example.fg",
                     include_system=False,
                 )
+
+    def test_collect_memory_info_uses_usbmux_for_ios_below_17(self):
+        from ios import dvt_metrics
+
+        udid = "IOS-TEST-15-001"
+        state.devices[udid] = MobileDevice(udid=udid, platform="ios", source="ios", os_version="15.8.7")
+        dvt_metrics._MEM_CACHE.pop(udid, None)
+
+        closed = []
+
+        class _FakeLockdown:
+            async def close(self):
+                closed.append(True)
+
+        class _FakeAsyncCtx:
+            def __init__(self, value=None):
+                self._value = value
+
+            async def __aenter__(self):
+                return self._value or self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class _FakeDeviceInfo(_FakeAsyncCtx):
+            async def sysmon_system_attributes(self):
+                return ["physMemSize", "vmUsedCount"]
+
+        class _FakeChannel:
+            async def receive_plist(self):
+                return [{"System": [3_000_000_000, 1_200_000_000]}]
+
+        class _FakeSysmontap(_FakeAsyncCtx):
+            def __init__(self, *args, **kwargs):
+                super().__init__()
+                self.channel = _FakeChannel()
+
+        async def _fake_create_usbmux(serial=None, autopair=False):
+            self.assertEqual(serial, udid)
+            self.assertFalse(autopair)
+            return _FakeLockdown()
+
+        with (
+            patch("pymobiledevice3.lockdown.create_using_usbmux", side_effect=_fake_create_usbmux),
+            patch("pymobiledevice3.remote.userspace_tunnel.UserspaceRsdTunnel", side_effect=AssertionError("should not use RSD tunnel on iOS 15")),
+            patch("pymobiledevice3.services.dvt.instruments.dvt_provider.DvtProvider", side_effect=lambda ld: _FakeAsyncCtx(ld)),
+            patch("pymobiledevice3.services.dvt.instruments.device_info.DeviceInfo", side_effect=lambda dvt: _FakeDeviceInfo()),
+            patch("pymobiledevice3.services.dvt.instruments.sysmontap.Sysmontap", side_effect=_FakeSysmontap),
+        ):
+            mem = dvt_metrics.collect_memory_info(udid, use_cache=False)
+
+        self.assertEqual(mem, {"used": 1_200_000_000, "total": 3_000_000_000})
+        self.assertEqual(closed, [True])
