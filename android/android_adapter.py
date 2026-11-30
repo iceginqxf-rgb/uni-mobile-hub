@@ -120,7 +120,7 @@ class AndroidAdapter:
                 with self._lock:
                     self._scrcpy_sessions[udid] = session
                 ctrl.attach_scrcpy(session)
-                if dev and session.resolution:
+                if dev and session.resolution and not (dev.screen_width and dev.screen_height):
                     dev.screen_width, dev.screen_height = session.resolution
                 return session
         except Exception as exc:  # noqa: BLE001 — fallback cleanly to ADB

@@ -7,6 +7,7 @@ import time
 from typing import Any, Optional, Tuple
 
 from android.adb_client import AdbClient
+from services.runtime_state import state
 from utils.app_errors import AppError, ErrorCode
 from utils.logging_setup import get_logger
 
@@ -52,13 +53,39 @@ class AndroidController:
             return sc.control
         return None
 
+    def _to_scrcpy_xy(
+        self,
+        x: int,
+        y: int,
+        ref_w: Optional[int] = None,
+        ref_h: Optional[int] = None,
+    ) -> Tuple[int, int]:
+        """Map physical/device coordinates into Scrcpy's scaled video resolution."""
+        with self._lock:
+            sc = self._scrcpy
+        sw, sh = (getattr(sc, "resolution", None) or (0, 0)) if sc is not None else (0, 0)
+        if not (sw and sh):
+            return int(x), int(y)
+        if ref_w and ref_h:
+            rw, rh = int(ref_w), int(ref_h)
+        else:
+            dev = state.get_device(self.udid)
+            rw = int(dev.screen_width or 0) if dev else 0
+            rh = int(dev.screen_height or 0) if dev else 0
+        if rw and rh and (rw, rh) != (sw, sh):
+            sx = max(0, min(sw - 1, int(round(float(x) * sw / rw))))
+            sy = max(0, min(sh - 1, int(round(float(y) * sh / rh))))
+            return sx, sy
+        return max(0, min(sw - 1, int(x))), max(0, min(sh - 1, int(y)))
+
     def tap(self, x: int, y: int) -> None:
         ctrl = self._live_scrcpy_control()
         if ctrl is not None:
             try:
-                ctrl.touch(int(x), int(y), 0)
+                sx, sy = self._to_scrcpy_xy(x, y)
+                ctrl.touch(sx, sy, 0)
                 time.sleep(0.02)
-                ctrl.touch(int(x), int(y), 1)
+                ctrl.touch(sx, sy, 1)
                 return
             except Exception as exc:  # noqa: BLE001 — fallback to adb
                 _log.debug("scrcpy tap failed on %s, falling back to adb: %s", self.udid, exc)
@@ -68,11 +95,31 @@ class AndroidController:
         ctrl = self._live_scrcpy_control()
         if ctrl is not None:
             try:
-                ctrl.swipe(int(x1), int(y1), int(x2), int(y2), duration_ms=max(50, int(duration * 1000)))
+                sx1, sy1 = self._to_scrcpy_xy(x1, y1)
+                sx2, sy2 = self._to_scrcpy_xy(x2, y2)
+                ctrl.swipe(sx1, sy1, sx2, sy2, duration_ms=max(50, int(duration * 1000)))
                 return
             except Exception as exc:  # noqa: BLE001
                 _log.debug("scrcpy swipe failed on %s, falling back to adb: %s", self.udid, exc)
         self.adb.swipe(self.udid, x1, y1, x2, y2, duration)
+
+    def touch(self, x: int, y: int, action: int) -> None:
+        """Inject a raw touch event (0=DOWN, 1=UP, 2=MOVE) scaled to Scrcpy video size."""
+        act = int(action)
+        ctrl = self._live_scrcpy_control()
+        if ctrl is not None:
+            sx, sy = self._to_scrcpy_xy(x, y)
+            ctrl.touch(sx, sy, act)
+            return
+        if act == 1:
+            self.adb.tap(self.udid, int(x), int(y))
+
+    def scroll(self, x: int, y: int, h_delta: float, v_delta: float) -> None:
+        """Inject a scroll event at (x, y) scaled to Scrcpy video size."""
+        ctrl = self._live_scrcpy_control()
+        if ctrl is not None:
+            sx, sy = self._to_scrcpy_xy(x, y)
+            ctrl.scroll(sx, sy, float(h_delta), float(v_delta))
 
     def double_tap(self, x: int, y: int) -> None:
         self.tap(x, y)

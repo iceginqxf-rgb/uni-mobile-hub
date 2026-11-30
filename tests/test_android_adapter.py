@@ -171,3 +171,57 @@ def test_android_connect_does_not_trip_idle_reaper_mid_connect(monkeypatch):
     assert state.idle_seconds("and-race") < 5.0
     reaper._tick(adapter)
     assert dev.connected is True
+
+
+def test_webrtc_dispatch_touch_and_scroll_scale_to_scrcpy_resolution(monkeypatch):
+    from android.device_models import AndroidDevice
+    from services.webrtc_bridge import WebRTCBridge
+
+    monkeypatch.setattr("android.adb_client.shutil.which", lambda name: "/usr/bin/adb" if name == "adb" else None)
+    reg = init_platform({"IOS_ENABLED": "0", "ANDROID_ENABLED": "1"})
+    adapter = reg.get("android")
+    state.upsert_device(
+        AndroidDevice(udid="and-touch", name="Phone", screen_width=1080, screen_height=2400, connected=True)
+    )
+    ctrl = adapter.controller("and-touch")
+
+    events: list[tuple] = []
+
+    class _FakeScrcpyCtrl:
+        def touch(self, x, y, action=0):
+            events.append(("touch", x, y, action))
+
+        def swipe(self, x1, y1, x2, y2, duration_ms=200):
+            events.append(("swipe", x1, y1, x2, y2, duration_ms))
+
+        def scroll(self, x, y, h_delta, v_delta):
+            events.append(("scroll", x, y, h_delta, v_delta))
+
+    fake_session = SimpleNamespace(alive=True, resolution=(486, 1080), control=_FakeScrcpyCtrl())
+    ctrl.attach_scrcpy(fake_session)
+
+    # Browser display coordinates (halfway at display 270x600) map to physical 540x1200 -> scrcpy 243x540
+    WebRTCBridge._dispatch_control(
+        "and-touch",
+        {"type": "touch", "action": 0, "x": 135, "y": 300, "display_width": 270, "display_height": 600},
+    )
+    WebRTCBridge._dispatch_control(
+        "and-touch",
+        {"type": "touch", "action": 2, "x": 135, "y": 200, "display_width": 270, "display_height": 600},
+    )
+    WebRTCBridge._dispatch_control(
+        "and-touch",
+        {"type": "touch", "action": 1, "x": 135, "y": 200, "display_width": 270, "display_height": 600},
+    )
+    WebRTCBridge._dispatch_control(
+        "and-touch",
+        {"type": "scroll", "x": 135, "y": 300, "display_width": 270, "display_height": 600, "h": 0, "v": -3},
+    )
+    ctrl.tap(540, 1200)
+
+    assert events[0] == ("touch", 243, 540, 0)
+    assert events[1] == ("touch", 243, 360, 2)
+    assert events[2] == ("touch", 243, 360, 1)
+    assert events[3] == ("scroll", 243, 540, 0.0, -900.0)
+    assert events[4] == ("touch", 243, 540, 0)
+    assert events[5] == ("touch", 243, 540, 1)

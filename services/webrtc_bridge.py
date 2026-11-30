@@ -502,7 +502,7 @@ class WebRTCBridge:
 
     # ── control data channel ─────────────────────────────────────────
     def _setup_control_channel(self, channel, udid: str) -> None:
-        busy = {"touch": False}  # server-side single-flight for tap/swipe
+        busy = {"touch": False, "live_touch_lock": asyncio.Lock()}  # server-side single-flight / order guard
 
         @channel.on("message")
         def _on_message(message):
@@ -514,8 +514,21 @@ class WebRTCBridge:
         except (ValueError, TypeError):
             return
         kind = msg.get("type")
-        # Drop a new gesture while one is in flight — freshest input wins, and
-        # WDA serializes anyway (mirrors the HTTP path's single-flight).
+        if kind == "touch":
+            # Raw DOWN/MOVE/UP stream must preserve order and never drop UP.
+            async with busy["live_touch_lock"]:
+                try:
+                    await asyncio.to_thread(self._dispatch_control, udid, msg)
+                except AppError as exc:
+                    with suppress(Exception):
+                        channel.send(json.dumps({"ok": False, "code": exc.code, "message": exc.message}))
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("webrtc control %s failed: %s", kind, exc)
+                    with suppress(Exception):
+                        channel.send(json.dumps({"ok": False, "message": str(exc)}))
+            return
+        # Drop a new discrete gesture while one is in flight — freshest input wins,
+        # and WDA serializes anyway (mirrors the HTTP path's single-flight).
         if kind in ("tap", "swipe", "longpress", "doubletap"):
             if busy["touch"]:
                 return
@@ -549,6 +562,10 @@ class WebRTCBridge:
             svc.long_press(udid, msg)
         elif kind == "doubletap":
             svc.double_tap(udid, msg)
+        elif kind == "touch":
+            svc.touch(udid, msg)
+        elif kind == "scroll":
+            svc.scroll(udid, msg)
         elif kind == "button":
             svc.button(udid, str(msg.get("name", "")))
         elif kind == "key":

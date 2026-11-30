@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Tuple
+import math
+import time
+from typing import Dict, Tuple
 
 from services import get_adapter
 from services.runtime_state import state
@@ -16,6 +18,8 @@ _log = get_logger(__name__)
 
 
 class IOSControlService:
+    _touch_starts: Dict[str, Tuple[float, float, float]] = {}
+
     @staticmethod
     def _device_size(udid: str, controller) -> Tuple[int, int]:
         dev = state.get_device(udid)
@@ -108,6 +112,49 @@ class IOSControlService:
             nx, ny = self._normalized_xy(udid, controller, x, y)
             sync_service.fanout(udid, "double_tap", {"nx": nx, "ny": ny})
         return {"x": x, "y": y}
+
+    def touch(self, udid: str, body: dict, *, skip_sync: bool = False) -> dict:
+        if body.get("nx") is None or body.get("ny") is None:
+            require(body, "x", "y")
+        action = int(body.get("action", 0))
+        controller = get_adapter().controller(udid)
+        x, y = self._resolve_point(udid, controller, body, "x", "y")
+        if hasattr(controller, "touch"):
+            controller.touch(x, y, action)
+        elif action == 1:
+            controller.tap(x, y)
+        if not skip_sync and sync_service.get_slaves(udid):
+            nx, ny = self._normalized_xy(udid, controller, x, y)
+            now = time.monotonic()
+            if action == 0:
+                self._touch_starts[udid] = (nx, ny, now)
+            elif action == 1:
+                start = self._touch_starts.pop(udid, None)
+                if start is not None:
+                    sx, sy, st = start
+                    dt = max(0.08, min(1.0, now - st))
+                    if math.hypot(nx - sx, ny - sy) < 0.03 and (now - st) < 0.45:
+                        sync_service.fanout(udid, "tap", {"nx": nx, "ny": ny})
+                    else:
+                        sync_service.fanout(
+                            udid,
+                            "swipe",
+                            {"nx1": sx, "ny1": sy, "nx2": nx, "ny2": ny, "duration": dt},
+                        )
+        return {"x": x, "y": y, "action": action}
+
+    def scroll(self, udid: str, body: dict) -> dict:
+        if body.get("nx") is None or body.get("ny") is None:
+            require(body, "x", "y")
+        controller = get_adapter().controller(udid)
+        x, y = self._resolve_point(udid, controller, body, "x", "y")
+        h_raw = float(body.get("h", body.get("h_delta", 0)) or 0)
+        v_raw = float(body.get("v", body.get("v_delta", 0)) or 0)
+        h_delta = h_raw * 300.0 if 0 < abs(h_raw) <= 10 else h_raw
+        v_delta = v_raw * 300.0 if 0 < abs(v_raw) <= 10 else v_raw
+        if hasattr(controller, "scroll"):
+            controller.scroll(x, y, h_delta, v_delta)
+        return {"x": x, "y": y, "h": h_delta, "v": v_delta}
 
     def long_press(self, udid: str, body: dict, *, skip_sync: bool = False) -> dict:
         if body.get("nx") is None or body.get("ny") is None:
