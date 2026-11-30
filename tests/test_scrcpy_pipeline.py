@@ -182,3 +182,42 @@ def test_android_adapter_falls_back_when_scrcpy_jar_missing(monkeypatch):
     assert fp.get_frame_size() == (1080, 2400)
     assert adapter.make_webrtc_track("and-fb") is None
     adapter.disconnect("and-fb")
+
+
+def test_scrcpy_video_track_refreshes_bootstrap_on_static_screen():
+    from aiortc.mediastreams import MediaStreamError
+
+    class _StaticSess:
+        def __init__(self):
+            self.alive = True
+            self.listeners = []
+
+        def get_h264_bootstrap(self):
+            return b"\x00\x00\x00\x01\x67\x42\x00\x1f\x00\x00\x00\x01\x68\xce\x00\x00\x00\x01\x65\x88"
+
+        def get_h264_parameter_sets(self):
+            return b"\x00\x00\x00\x01\x67\x42\x00\x1f\x00\x00\x00\x01\x68\xce"
+
+        def add_h264_listener(self, cb):
+            self.listeners.append(cb)
+
+        def remove_h264_listener(self, cb):
+            if cb in self.listeners:
+                self.listeners.remove(cb)
+
+    async def _run():
+        sess = _StaticSess()
+        track = ScrcpyVideoTrack(sess, loop=asyncio.get_running_loop(), idle_refresh_s=0.05)
+        track.start()
+        p0 = await track.recv()  # initial bootstrap (pts=0)
+        p1 = await track.recv()  # refreshed bootstrap after static timeout
+        p2 = await track.recv()  # subsequent keepalive refresh
+        assert p0.pts == 0
+        assert p1.pts >= 90000
+        assert p2.pts > p1.pts
+        sess.alive = False
+        with pytest.raises(MediaStreamError):
+            await track.recv()
+        track.stop()
+
+    asyncio.run(_run())

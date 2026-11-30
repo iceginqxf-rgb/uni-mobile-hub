@@ -12,7 +12,7 @@ from contextlib import suppress
 from typing import Any, Deque, Optional
 
 import av
-from aiortc.mediastreams import MediaStreamTrack
+from aiortc.mediastreams import MediaStreamError, MediaStreamTrack
 
 from ios.screen_provider.base_provider import BaseScreenProvider
 from utils.logging_setup import get_logger
@@ -27,10 +27,17 @@ class ScrcpyVideoTrack(MediaStreamTrack):  # type: ignore[misc]
 
     kind = "video"
 
-    def __init__(self, session, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
+    def __init__(
+        self,
+        session,
+        loop: Optional[asyncio.AbstractEventLoop] = None,
+        *,
+        idle_refresh_s: float = 1.0,
+    ) -> None:
         super().__init__()
         self._session = session
         self._loop = loop
+        self._idle_refresh_s = max(0.05, float(idle_refresh_s))
         self._queue: Optional[asyncio.Queue[Any]] = asyncio.Queue(maxsize=128) if loop is not None else None
         self._pre_loop_buf: Deque[Any] = deque(maxlen=128)
         self._lock = threading.Lock()
@@ -130,7 +137,22 @@ class ScrcpyVideoTrack(MediaStreamTrack):  # type: ignore[misc]
         if self._loop is None:
             self.bind_loop(asyncio.get_running_loop())
         assert self._queue is not None
-        return await self._queue.get()
+        while not self._stopped:
+            try:
+                return await asyncio.wait_for(self._queue.get(), timeout=self._idle_refresh_s)
+            except asyncio.TimeoutError:
+                if getattr(self._session, "alive", True) is False:
+                    raise MediaStreamError
+                bootstrap = self._session.get_h264_bootstrap()
+                if not bootstrap:
+                    continue
+                with self._lock:
+                    self._last_pts = max(self._last_pts + 90000, 90000)
+                    pts = self._last_pts
+                pkt = self._build_packet(bootstrap, pts_90khz=pts)
+                if pkt is not None:
+                    return pkt
+        raise MediaStreamError
 
     def stop(self) -> None:
         self._stopped = True

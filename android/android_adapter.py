@@ -86,10 +86,13 @@ class AndroidAdapter:
             dev.orientation = ctrl.get_orientation()
         except AppError:
             pass
-        dev.connected = True
+        # Stamp activity before slow scrcpy startup and mark connected only after
+        # startup completes so IdleReaper cannot disconnect mid-connect.
+        state.touch(udid)
         if self.use_scrcpy:
             self._ensure_scrcpy_session(udid, dev, ctrl)
         state.touch(udid)
+        dev.connected = True
         return dev  # type: ignore[return-value]
 
     def _ensure_scrcpy_session(self, udid: str, dev: Optional[AndroidDevice], ctrl: AndroidController):

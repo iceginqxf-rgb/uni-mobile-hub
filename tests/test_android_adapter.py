@@ -142,3 +142,32 @@ def test_android_adapter_degrades_when_adb_missing(monkeypatch):
     assert adapter.discover() == []
     with pytest.raises(AppError):
         adapter.adb.shell("x", "echo hi")
+
+
+def test_android_connect_does_not_trip_idle_reaper_mid_connect(monkeypatch):
+    from android.device_models import AndroidDevice
+    from services.idle_reaper import IdleReaper
+
+    monkeypatch.setattr("android.adb_client.shutil.which", lambda name: "/usr/bin/adb" if name == "adb" else None)
+    adapter = AndroidAdapter({"ANDROID_USE_SCRCPY": "1"})
+    monkeypatch.setattr(adapter.adb, "get_screen_size", lambda _s: (1080, 2400))
+    monkeypatch.setattr(adapter.adb, "get_orientation", lambda _s: "PORTRAIT")
+    dev = state.upsert_device(AndroidDevice(udid="and-race", name="Phone"))
+
+    reaper = IdleReaper(timeout_s=300)
+    reaped_mid_connect = []
+
+    def slow_scrcpy(udid, target_dev, ctrl):
+        assert target_dev.connected is False
+        assert state.idle_seconds(udid) < 5.0
+        reaper._tick(adapter)
+        reaped_mid_connect.append(target_dev.connected)
+        return None
+
+    monkeypatch.setattr(adapter, "_ensure_scrcpy_session", slow_scrcpy)
+    adapter.connect("and-race")
+    assert reaped_mid_connect == [False]
+    assert dev.connected is True
+    assert state.idle_seconds("and-race") < 5.0
+    reaper._tick(adapter)
+    assert dev.connected is True

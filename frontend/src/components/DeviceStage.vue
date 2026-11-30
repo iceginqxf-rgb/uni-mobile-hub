@@ -493,6 +493,7 @@ const live = computed(() => {
   return stream.running.value;
 });
 const chipText = computed(() => {
+  if (!props.connected) return t("detail.androidDown");
   if (mode.value === "hevc") {
     return hevc.running.value ? t("stream.live") + " · HEVC" : t("stream.connecting");
   }

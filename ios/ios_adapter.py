@@ -190,8 +190,8 @@ class IOSAdapter:
         except AppError as exc:
             _log.info("MJPEG settings not applied (will use screenshot fallback): %s", exc.code)
         device.wda_running = True
+        state.touch(udid)  # reset idle clock before marking connected
         device.connected = True
-        state.touch(udid)  # reset idle clock on (re)connect
         try:
             w, h = controller.get_window_size()
             if w and h:
