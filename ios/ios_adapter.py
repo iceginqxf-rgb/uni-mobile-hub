@@ -588,11 +588,19 @@ class IOSAdapter:
         if (provider or "hevc").lower() == "avfoundation":
             from ios.screen_transport.avfoundation_macos import AvFoundationTransport
 
+            exclude_names = [
+                d.name
+                for u, d in state.devices.items()
+                if u != udid
+                and getattr(d, "platform", "ios") == "ios"
+                and getattr(d, "name", None)
+            ]
             return AvFoundationTransport(
                 udid,
                 device_name=device.name or udid,
                 fps=int(self.config.get("IOS_AVF_FPS", 60)),
                 bitrate=int(self.config.get("IOS_AVF_BITRATE", 4000000)),
+                exclude_names=exclude_names,
             )
         from ios.screen_transport.hevc_rsd import HevcRsdTransport
 

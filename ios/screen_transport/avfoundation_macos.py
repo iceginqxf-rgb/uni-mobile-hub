@@ -220,6 +220,7 @@ class AvFoundationTransport(BaseScreenTransport):
         *,
         fps: int = 60,
         bitrate: int = 4_000_000,
+        exclude_names: Optional[list[str]] = None,
         helper_dir: Optional[str] = None,
         _launch_fn: Optional[Callable[[int, str], None]] = None,
     ):
@@ -227,6 +228,7 @@ class AvFoundationTransport(BaseScreenTransport):
         self.device_name = device_name or udid
         self.fps = max(1, min(120, int(fps)))
         self.bitrate = max(200_000, int(bitrate))
+        self.exclude_names = [n for n in (exclude_names or []) if n and n.strip()]
         self._helper_dir = helper_dir
         self._launch_fn = _launch_fn
 
@@ -311,6 +313,8 @@ class AvFoundationTransport(BaseScreenTransport):
                     "--parent-pid",
                     str(os.getpid()),
                 ]
+                for other_name in self.exclude_names:
+                    cmd.extend(["--exclude-name", other_name])
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
                 if res.returncode != 0:
                     raise AppError(

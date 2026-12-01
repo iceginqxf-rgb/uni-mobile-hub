@@ -17,6 +17,7 @@ private enum MsgType: UInt8 {
 private struct CliConfig {
     var deviceName: String = ""
     var deviceUid: String = ""
+    var excludeNames: Set<String> = []
     var port: UInt16 = 0
     var token: String = ""
     var fps: Int = 60
@@ -36,6 +37,12 @@ private func parseArgs(_ args: [String]) -> CliConfig {
             if let v = nextVal { cfg.deviceName = v; i += 1 }
         case "--uid":
             if let v = nextVal { cfg.deviceUid = v; i += 1 }
+        case "--exclude-name":
+            if let v = nextVal {
+                let norm = v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !norm.isEmpty { cfg.excludeNames.insert(norm) }
+                i += 1
+            }
         case "--port":
             if let v = nextVal, let p = UInt16(v) { cfg.port = p; i += 1 }
         case "--token":
@@ -84,8 +91,14 @@ private func enableCmioScreenCapture() {
     )
 }
 
-private func findMuxedDevice(uid: String, name: String, timeoutSeconds: Double = 4.0) -> AVCaptureDevice? {
-    let deadline = Date().addingTimeInterval(timeoutSeconds)
+private func findMuxedDevice(
+    uid: String,
+    name: String,
+    excludeNames: Set<String> = [],
+    timeoutSeconds: Double = 4.0
+) -> AVCaptureDevice? {
+    let start = Date()
+    let deadline = start.addingTimeInterval(timeoutSeconds)
     let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
     let lowerName = trimmedName.lowercased()
     while true {
@@ -106,6 +119,17 @@ private func findMuxedDevice(uid: String, name: String, timeoutSeconds: Double =
                 $0.localizedName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lowerName
             }) {
                 return ci
+            }
+        }
+        // Fallback after initial 0.8s discovery settle when CoreMediaIO cached an old DeviceName:
+        // if all sibling connected iOS names are excluded and exactly one unmatched device remains, pick it.
+        if !excludeNames.isEmpty && Date().timeIntervalSince(start) >= 0.8 {
+            let remaining = devices.filter { dev in
+                let norm = dev.localizedName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return !excludeNames.contains(norm)
+            }
+            if remaining.count == 1 {
+                return remaining[0]
             }
         }
         if Date() >= deadline {
@@ -483,7 +507,11 @@ struct Main {
         }
 
         enableCmioScreenCapture()
-        guard let device = findMuxedDevice(uid: cfg.deviceUid, name: cfg.deviceName) else {
+        guard let device = findMuxedDevice(
+            uid: cfg.deviceUid,
+            name: cfg.deviceName,
+            excludeNames: cfg.excludeNames
+        ) else {
             transport.sendError("AVFoundation device not found: \(cfg.deviceName)")
             transport.close()
             exit(3)

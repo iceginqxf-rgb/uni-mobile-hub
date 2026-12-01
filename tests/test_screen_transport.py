@@ -593,3 +593,22 @@ def test_start_stream_reattaches_wda_only_for_avfoundation(monkeypatch):
         state.devices.pop(udid_hevc, None)
         state.streams.pop(udid_avf, None)
         state.streams.pop(udid_hevc, None)
+
+
+def test_ios_adapter_make_screen_transport_passes_sibling_exclude_names():
+    udid_target = "IOS-TARGET-IPAD"
+    udid_other = "IOS-OTHER-IPHONE"
+    state.devices[udid_target] = IOSDevice(
+        udid=udid_target, name="DeviceA", ios_version="15.8.8", connected=True, local_wda_port=18100
+    )
+    state.devices[udid_other] = IOSDevice(
+        udid=udid_other, name="DeviceB", ios_version="15.8.7", connected=True, local_wda_port=18101
+    )
+    try:
+        adapter = IOSAdapter({})
+        tr = adapter.make_screen_transport(udid_target, provider="avfoundation")
+        assert tr.device_name == "DeviceA"
+        assert tr.exclude_names == ["DeviceB"]
+    finally:
+        state.devices.pop(udid_target, None)
+        state.devices.pop(udid_other, None)
