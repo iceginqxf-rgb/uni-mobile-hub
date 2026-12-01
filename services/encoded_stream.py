@@ -45,13 +45,17 @@ class EncodedStreamSession:
         self._thread.start()
         _emit_safe(
             "stream:started",
-            {"udid": self.udid, "provider": self.provider_name},
+            {
+                "udid": self.udid,
+                "provider": self.provider_name,
+                "hid_touch": bool(getattr(self.transport, "supports_hid_touch", lambda: False)()),
+            },
             self.udid,
         )
 
     def _run(self) -> None:
         misses = 0
-        config_sent = False
+        last_config: Optional[tuple[str, bytes]] = None
         while not self._stop.is_set():
             packet = self.transport.read_packet()
             if self._stop.is_set():
@@ -78,9 +82,9 @@ class EncodedStreamSession:
                 continue
             misses = 0
             if (
-                not config_sent
-                and packet.codec_string
+                packet.codec_string
                 and packet.description
+                and (packet.codec_string, packet.description) != last_config
             ):
                 _emit_safe(
                     "stream:hevc-config",
@@ -91,8 +95,8 @@ class EncodedStreamSession:
                     },
                     self.udid,
                 )
-                config_sent = True
-            if not config_sent:
+                last_config = (packet.codec_string, packet.description)
+            if last_config is None:
                 continue
             self._frames += 1
             _emit_safe(

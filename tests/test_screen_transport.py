@@ -324,3 +324,272 @@ def test_hevc_hid_loop_dispatches_contact_and_release(monkeypatch):
         (TOUCHSCREEN_STATE_CONTACT, 40000, 16384, DIGITIZER_SURFACE_MAIN_TOUCHSCREEN),
         (TOUCHSCREEN_STATE_RELEASE, 40000, 16384, DIGITIZER_SURFACE_MAIN_TOUCHSCREEN),
     ]
+
+
+def test_resolve_screen_provider_with_avfoundation():
+    assert resolve_screen_provider("auto", "27.0", avfoundation_enabled=True) == "hevc"
+    assert resolve_screen_provider("auto", "15.8.7", avfoundation_enabled=True) == "avfoundation"
+    assert resolve_screen_provider("hevc", "18.6.2", avfoundation_enabled=True) == "avfoundation"
+    assert resolve_screen_provider("avfoundation", "15.8.7", avfoundation_enabled=False) == "mjpeg"
+    assert resolve_screen_provider("avfoundation", "15.8.7", avfoundation_enabled=True) == "avfoundation"
+
+
+def test_frame_avcc_access_unit_layout():
+    from ios.screen_transport.avfoundation_macos import frame_avcc_access_unit
+
+    au = b"\x00\x00\x00\x02\x65\x88"
+    key = frame_avcc_access_unit(au, key=True)
+    assert key[4] == 0
+    assert int.from_bytes(key[:4], "big") == 1 + len(au)
+    assert key[5:] == au
+    assert frame_avcc_access_unit(au, key=False)[4] == 1
+    assert frame_avcc_access_unit(au, key=True, reset=True)[4] == 2
+
+
+def test_avfoundation_transport_wire_protocol_and_rotation():
+    import socket
+    import struct
+    import threading
+    from ios.screen_transport.avfoundation_macos import (
+        MSG_CONFIG,
+        MSG_DELTA,
+        MSG_KEY,
+        MSG_KEY_RESET,
+        AvFoundationTransport,
+    )
+
+    received_cmds = bytearray()
+
+    def _pack(msg_type: int, payload: bytes) -> bytes:
+        return struct.pack("!BI", msg_type, len(payload)) + payload
+
+    def _cfg_payload(codec: str, avcc: bytes) -> bytes:
+        c = codec.encode("ascii")
+        return struct.pack("!H", len(c)) + c + avcc
+
+    def _fake_launch(port: int, token: str) -> None:
+        def _worker():
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.sendall((token + "\n").encode("ascii"))
+                avcc1 = b"\x01\x64\x00\x2a\xff"
+                s.sendall(_pack(MSG_CONFIG, _cfg_payload("avc1.64002a", avcc1)))
+                s.sendall(_pack(MSG_KEY_RESET, b"\x00\x00\x00\x02\x65\x01"))
+                s.sendall(_pack(MSG_DELTA, b"\x00\x00\x00\x02\x41\x02"))
+                # Wait briefly for request_keyframe 'K' before sending rotated config
+                s.settimeout(1.0)
+                try:
+                    data = s.recv(16)
+                    received_cmds.extend(data)
+                except OSError:
+                    pass
+                avcc2 = b"\x01\x64\x00\x2a\xfe"
+                s.sendall(_pack(MSG_CONFIG, _cfg_payload("avc1.64002a", avcc2)))
+                s.sendall(_pack(MSG_KEY_RESET, b"\x00\x00\x00\x02\x65\x03"))
+                # Keep socket open until client stops
+                while True:
+                    try:
+                        more = s.recv(64)
+                        if not more:
+                            break
+                        received_cmds.extend(more)
+                    except OSError:
+                        break
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    tr = AvFoundationTransport("IOS-AVF-01", "TestPhone", _launch_fn=_fake_launch)
+    tr.start()
+    try:
+        assert tr.health() is True
+        assert tr.supports_hid_touch() is False
+
+        p1 = tr.read_packet()
+        assert p1 is not None and p1.codec == "h264" and p1.keyframe is True and p1.reset is True
+        assert p1.codec_string == "avc1.64002a" and p1.description == b"\x01\x64\x00\x2a\xff"
+
+        p2 = tr.read_packet()
+        assert p2 is not None and p2.keyframe is False and p2.reset is False
+
+        tr.request_keyframe()
+        p3 = tr.read_packet()
+        assert p3 is not None and p3.keyframe is True and p3.reset is True
+        assert p3.description == b"\x01\x64\x00\x2a\xfe"
+        assert b"K" in bytes(received_cmds)
+    finally:
+        tr.stop()
+        assert tr.health() is False
+
+
+def test_encoded_stream_session_emits_hid_touch_and_reconfig_on_rotation(monkeypatch):
+    import base64
+
+    emitted = []
+    monkeypatch.setattr("services.encoded_stream._emit_safe", lambda ev, payload, room=None: emitted.append((ev, payload)))
+
+    class _FakeTransport(BaseScreenTransport):
+        name = "avfoundation"
+
+        def __init__(self):
+            self._packets = [
+                EncodedPacket(codec="h264", keyframe=True, data=b"k1", codec_string="avc1.64002a", description=b"cfg1", reset=True),
+                EncodedPacket(codec="h264", keyframe=False, data=b"d1", codec_string="avc1.64002a", description=b"cfg1"),
+                EncodedPacket(codec="h264", keyframe=True, data=b"k2", codec_string="avc1.64002a", description=b"cfg2", reset=True),
+            ]
+            self.stopped = False
+
+        @staticmethod
+        def supports_hid_touch():
+            return False
+
+        def start(self):
+            return None
+
+        def stop(self):
+            self.stopped = True
+
+        def read_packet(self):
+            if self._packets:
+                return self._packets.pop(0)
+            self.stopped = True
+            return None
+
+        def health(self):
+            return not self.stopped
+
+    sess = EncodedStreamSession("IOS-ROT-01", _FakeTransport())
+    sess.start()
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        if any(ev == "stream:error" for ev, _ in emitted):
+            break
+        time.sleep(0.02)
+    sess.stop()
+
+    started = [p for ev, p in emitted if ev == "stream:started"]
+    configs = [p for ev, p in emitted if ev == "stream:hevc-config"]
+    frames = [p for ev, p in emitted if ev == "stream:hevc"]
+    assert started == [{"udid": "IOS-ROT-01", "provider": "avfoundation", "hid_touch": False}]
+    assert [base64.b64decode(c["description"]) for c in configs] == [b"cfg1", b"cfg2"]
+    assert len(frames) == 3
+
+
+def test_avfoundation_open_failure_and_unhealthy_fall_back_to_mjpeg(monkeypatch):
+    udid = "udid-avf-fallback"
+    state.devices[udid] = IOSDevice(
+        udid=udid, ios_version="15.8.7", connected=True, local_wda_port=18100
+    )
+
+    class _AvfFailAdapter:
+        def __init__(self):
+            self.jpeg = _Jpeg()
+            self.calls = []
+
+        @staticmethod
+        def check_wda(_udid):
+            return True
+
+        def make_screen_transport(self, _udid, provider="hevc"):
+            self.calls.append(provider)
+            raise AppError(ErrorCode.SCREEN_PROVIDER_FAILED, "avf failed")
+
+        def make_screen_provider(self, _udid, name, **_kwargs):
+            assert name == "mjpeg"
+            return self.jpeg
+
+    adapter = _AvfFailAdapter()
+    monkeypatch.setattr("services.ios_stream_service.get_adapter", lambda: adapter)
+    monkeypatch.setattr("ios.screen_transport.avfoundation_macos.avfoundation_api_available", lambda: True)
+    svc = IOSStreamService(
+        {"IOS_SCREEN_PROVIDER": "mjpeg", "IOS_ENABLE_AVFOUNDATION": "1", "IOS_STREAM_MAX_RECOVERY": 1}
+    )
+    try:
+        status = svc.start_stream(udid, provider="auto")
+        assert adapter.calls == ["avfoundation"]
+        assert status["provider"] == "mjpeg"
+        assert status["running"] is True
+    finally:
+        svc.stop_stream(udid)
+        state.devices.pop(udid, None)
+        state.streams.pop(udid, None)
+
+
+def test_start_stream_reattaches_wda_only_for_avfoundation(monkeypatch):
+    udid_avf = "udid-avf-reattach"
+    udid_hevc = "udid-hevc-no-reattach"
+    state.devices[udid_avf] = IOSDevice(
+        udid=udid_avf, ios_version="15.8.7", connected=True, local_wda_port=18100
+    )
+    state.devices[udid_hevc] = IOSDevice(
+        udid=udid_hevc, ios_version="27.0", connected=True, local_wda_port=18101
+    )
+
+    class _OkTransport(BaseScreenTransport):
+        def __init__(self, prov_name):
+            self.name = prov_name
+            self.stopped = False
+
+        def start(self):
+            return None
+
+        def stop(self):
+            self.stopped = True
+
+        def read_packet(self):
+            if self.stopped:
+                return None
+            time.sleep(0.05)
+            return EncodedPacket(
+                codec="h264" if self.name == "avfoundation" else "hevc",
+                keyframe=True,
+                data=b"\x00\x00\x00\x02\x00\x01",
+                codec_string="avc1.64002a" if self.name == "avfoundation" else "hev1.1.6.L150.B0",
+                description=b"\x01\x02",
+                reset=True,
+            )
+
+        def health(self):
+            return not self.stopped
+
+    class _RecordingAdapter:
+        def __init__(self):
+            self.reattach_calls = []
+
+        @staticmethod
+        def check_wda(_udid):
+            return True
+
+        def make_screen_transport(self, _udid, provider="hevc"):
+            return _OkTransport(provider)
+
+        @staticmethod
+        def make_screen_provider(_udid, _name, **_kwargs):
+            return _Jpeg()
+
+        def reconnect_wda_after_usb_switch(self, udid):
+            self.reattach_calls.append(udid)
+
+    adapter = _RecordingAdapter()
+    monkeypatch.setattr("services.ios_stream_service.get_adapter", lambda: adapter)
+    monkeypatch.setattr("ios.screen_transport.avfoundation_macos.avfoundation_api_available", lambda: True)
+    svc = IOSStreamService(
+        {"IOS_SCREEN_PROVIDER": "mjpeg", "IOS_ENABLE_AVFOUNDATION": "1", "IOS_STREAM_MAX_RECOVERY": 1}
+    )
+    try:
+        st_avf = svc.start_stream(udid_avf, provider="auto")
+        assert st_avf["provider"] == "avfoundation"
+        assert adapter.reattach_calls == [udid_avf]
+
+        st_hevc = svc.start_stream(udid_hevc, provider="auto")
+        assert st_hevc["provider"] == "hevc"
+        assert adapter.reattach_calls == [udid_avf]
+
+        st_mjpeg = svc.start_stream(udid_avf, provider="mjpeg")
+        assert st_mjpeg["provider"] == "mjpeg"
+        assert adapter.reattach_calls == [udid_avf]
+    finally:
+        svc.stop_stream(udid_avf)
+        svc.stop_stream(udid_hevc)
+        state.devices.pop(udid_avf, None)
+        state.devices.pop(udid_hevc, None)
+        state.streams.pop(udid_avf, None)
+        state.streams.pop(udid_hevc, None)

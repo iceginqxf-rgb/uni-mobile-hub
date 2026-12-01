@@ -36,6 +36,16 @@ class IOSStreamService:
         self._stream_params: dict[str, dict] = {}
         self._no_recover: set[str] = set()  # udids the user explicitly stopped
 
+    def _avfoundation_enabled(self) -> bool:
+        if str(self.config.get("IOS_ENABLE_AVFOUNDATION", "0")) != "1":
+            return False
+        try:
+            from ios.screen_transport.avfoundation_macos import avfoundation_api_available
+
+            return avfoundation_api_available()
+        except ImportError:
+            return False
+
     def choose_provider(self, udid: str, provider: Optional[str]) -> str:
         dev = state.get_device(udid)
         if dev and getattr(dev, "platform", "ios") != "ios":
@@ -45,6 +55,7 @@ class IOSStreamService:
             provider,
             version,
             default=str(self.config.get("IOS_SCREEN_PROVIDER", "mjpeg")),
+            avfoundation_enabled=self._avfoundation_enabled(),
         )
 
     @staticmethod
@@ -86,8 +97,12 @@ class IOSStreamService:
                 self._recovery_count.pop(udid, None)
                 self._no_recover.discard(udid)
         try:
-            if provider_name == "hevc":
-                transport = adapter.make_screen_transport(udid)
+            if provider_name in ("hevc", "avfoundation"):
+                transport = (
+                    adapter.make_screen_transport(udid, provider="avfoundation")
+                    if provider_name == "avfoundation"
+                    else adapter.make_screen_transport(udid)
+                )
                 session = EncodedStreamSession(
                     udid, transport, on_unhealthy=self._on_unhealthy
                 )
@@ -104,10 +119,10 @@ class IOSStreamService:
             # screenshot path can't work either — re-raise so the client gets
             # a clean WDA_NOT_RUNNING instead of a httpx InvalidURL crash.
             non_recoverable = {ErrorCode.WDA_NOT_RUNNING, ErrorCode.DEVICE_DISCONNECTED}
-            if provider_name == "hevc" and exc.code not in non_recoverable:
-                # Native HEVC is optional. Control stays on WDA; picture falls
-                # back to the existing MJPEG provider in this same start.
-                _log.warning("HEVC transport failed (%s); falling back to MJPEG", exc.code)
+            if provider_name in ("hevc", "avfoundation") and exc.code not in non_recoverable:
+                # Native HEVC/AVFoundation is optional. Control stays on WDA;
+                # picture falls back to the existing MJPEG provider in this same start.
+                _log.warning("%s transport failed (%s); falling back to MJPEG", provider_name.upper(), exc.code)
                 return self.start_stream(udid, provider="mjpeg", fps=fps, _recovery=_recovery)
             if provider_name not in ("screenshot",) and exc.code not in non_recoverable:
                 _log.warning("Stream provider %s failed (%s); falling back to screenshot", provider_name, exc.code)
@@ -123,6 +138,11 @@ class IOSStreamService:
         if dev:
             dev.streaming = True
             dev.screen_provider = session.provider_name
+        if provider_name == "avfoundation" and hasattr(adapter, "reconnect_wda_after_usb_switch"):
+            try:
+                adapter.reconnect_wda_after_usb_switch(udid)
+            except AppError as exc:
+                _log.warning("stream %s: post-avfoundation WDA re-attach failed (%s)", udid, exc.code)
         return session.status()
 
     def _on_unhealthy(self, udid: str) -> None:
@@ -164,9 +184,9 @@ class IOSStreamService:
         if udid in self._no_recover:
             return
         try:
-            # HEVC dies first into MJPEG (still a live picture). Only a dead
-            # MJPEG session drops down to screenshot polling.
-            nxt = "mjpeg" if kind == "hevc" else "screenshot"
+            # Native encoded transports die first into MJPEG (still a live picture).
+            # Only a dead MJPEG session drops down to screenshot polling.
+            nxt = "mjpeg" if kind in ("hevc", "avfoundation") else "screenshot"
             _log.info("stream %s: auto-recovering via %s (attempt %d/%d)",
                       udid, nxt, n + 1, self.max_recovery)
             self.start_stream(udid, provider=nxt, fps=fps, _recovery=True)

@@ -160,8 +160,16 @@ class AdapterRegistry:
     def fallback_provider(self, udid: str, fps: Optional[int] = None):
         return self.adapter_for(udid).fallback_provider(udid, fps=fps)
 
-    def make_screen_transport(self, udid: str):
-        return self.adapter_for(udid).make_screen_transport(udid)
+    def make_screen_transport(self, udid: str, provider: str = "hevc"):
+        adapter = self.adapter_for(udid)
+        if (provider or "hevc").lower() == "hevc":
+            return adapter.make_screen_transport(udid)
+        return adapter.make_screen_transport(udid, provider=provider)
+
+    def reconnect_wda_after_usb_switch(self, udid: str) -> None:
+        adapter = self.adapter_for(udid)
+        if hasattr(adapter, "reconnect_wda_after_usb_switch"):
+            adapter.reconnect_wda_after_usb_switch(udid)
 
     def stop_stream(self, udid: str) -> None:
         self.adapter_for(udid).stop_stream(udid)

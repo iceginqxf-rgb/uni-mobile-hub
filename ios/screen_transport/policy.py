@@ -38,17 +38,22 @@ def resolve_screen_provider(
     requested: Optional[str],
     ios_version: str,
     default: str = "mjpeg",
+    *,
+    avfoundation_enabled: bool = False,
 ) -> str:
-    """Map a client request onto ``hevc`` / ``mjpeg`` / ``screenshot``.
+    """Map a client request onto ``hevc`` / ``avfoundation`` / ``mjpeg`` / ``screenshot``.
 
-    ``auto`` (and an explicit ``hevc`` on an older phone) becomes MJPEG when
-    the device is below iOS 27. Unknown versions do the same.
+    ``auto`` (and an explicit ``hevc`` on an older phone) uses ``avfoundation``
+    when enabled on macOS for iOS < 27, otherwise ``mjpeg``.
     """
     name = (requested or default or "mjpeg").strip().lower()
+    fallback_below_27 = "avfoundation" if avfoundation_enabled else "mjpeg"
     if name == "auto":
-        name = "hevc" if hevc_supported_ios(ios_version) else "mjpeg"
+        name = "hevc" if hevc_supported_ios(ios_version) else fallback_below_27
     elif name == "hevc" and not hevc_supported_ios(ios_version):
+        name = fallback_below_27
+    elif name == "avfoundation" and not avfoundation_enabled:
         name = "mjpeg"
-    if name not in ("hevc", "mjpeg", "screenshot"):
+    if name not in ("hevc", "avfoundation", "mjpeg", "screenshot"):
         name = "mjpeg"
     return name

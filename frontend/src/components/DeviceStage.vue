@@ -189,7 +189,7 @@ import StreamPanel from "./StreamPanel.vue";
 import { useStream } from "../composables/useStream";
 import { useWebRTC } from "../composables/useWebRTC";
 import { useScrcpyStream } from "../composables/useScrcpyStream";
-import { useHevcStream, browserSupportsHevc, iosSupportsHevc } from "../composables/useHevcStream";
+import { useHevcStream, browserSupportsH264, browserSupportsHevc, iosSupportsHevc } from "../composables/useHevcStream";
 import { useDevices } from "../composables/useDevices";
 import { useControl } from "../composables/useControl";
 import { useScreenRecorder } from "../composables/useScreenRecorder";
@@ -257,7 +257,7 @@ onMounted(() => {
 });
 defineExpose({ toggleFullscreen });
 
-const { devices, webrtcEnabled, hevcAvailable } = useDevices();
+const { devices, webrtcEnabled, hevcAvailable, avfoundationAvailable } = useDevices();
 
 const stream = useStream(props.udid);
 const rtc = useWebRTC(props.udid);
@@ -280,7 +280,7 @@ const activeMediaStream = computed(() => {
   return null;
 });
 const activeRtcControl = computed(() => {
-  if (mode.value === "hevc") return hevc.sendTouch;
+  if (mode.value === "hevc") return hevc.hidTouch.value ? hevc.sendTouch : null;
   if (mode.value === "webrtc") return rtc.sendControl;
   if (mode.value === "scrcpy-rtc") return scrcpyRtc.sendControl;
   return null;
@@ -496,7 +496,10 @@ const live = computed(() => {
 const chipText = computed(() => {
   if (!props.connected) return t("detail.androidDown");
   if (mode.value === "hevc") {
-    return hevc.running.value ? t("stream.live") + " · HEVC" : t("stream.connecting");
+    if (!hevc.running.value) return t("stream.connecting");
+    return hevc.provider.value === "avfoundation"
+      ? t("stream.live") + " · 60fps H.264"
+      : t("stream.live") + " · HEVC";
   }
   if (mode.value === "webrtc") {
     const label = isAndroid.value ? "Scrcpy" : "WebRTC";
@@ -529,7 +532,7 @@ async function pickTransport() {
     else useJpeg("scrcpy");
     return;
   }
-  // Single-device iOS stage: HEVC -> WebRTC -> MJPEG.
+  // Single-device iOS stage: HEVC (iOS 27+) / AVFoundation H.264 (macOS iOS <27) -> WebRTC -> MJPEG.
   const version = device.value?.ios_version || "";
   if (!props.compact && hevcAvailable.value === true && iosSupportsHevc(version)) {
     const ok = await browserSupportsHevc();
@@ -540,7 +543,16 @@ async function pickTransport() {
       return;
     }
   }
-  if (!props.compact && hevcAvailable.value === null) return;
+  if (!props.compact && avfoundationAvailable.value === true && !iosSupportsHevc(version)) {
+    const ok = await browserSupportsH264();
+    if (!props.connected || mode.value) return;
+    if (ok) {
+      mode.value = "hevc";
+      hevc.start();
+      return;
+    }
+  }
+  if (!props.compact && (hevcAvailable.value === null || avfoundationAvailable.value === null)) return;
   if (webrtcEnabled.value) useWebRtc();
   else useJpeg("mjpeg");
 }
@@ -561,7 +573,7 @@ watch(
   },
   { immediate: true },
 );
-watch([hevcAvailable, webrtcEnabled], () => {
+watch([hevcAvailable, avfoundationAvailable, webrtcEnabled], () => {
   if (props.connected) pickTransport();
 });
 

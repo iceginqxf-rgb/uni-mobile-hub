@@ -150,21 +150,25 @@ class TestCrossOSControlPolish(unittest.TestCase):
         app = Flask(__name__)
         app.register_blueprint(health_bp)
         with (
-            patch("api.health_api.get_adapter", return_value=_StubAdapter({"IOS_ENABLE_HEVC": "0"})),
+            patch("api.health_api.get_adapter", return_value=_StubAdapter({"IOS_ENABLE_HEVC": "0", "IOS_ENABLE_AVFOUNDATION": "0"})),
             patch("api.health_api._hevc_available", return_value=True),
+            patch("api.health_api._avfoundation_available", return_value=True),
         ):
             with app.test_client() as client:
                 r = client.get("/api/health")
                 self.assertEqual(r.status_code, 200)
                 self.assertFalse(r.get_json()["data"]["hevc_available"])
+                self.assertFalse(r.get_json()["data"]["avfoundation_available"])
 
         with (
-            patch("api.health_api.get_adapter", return_value=_StubAdapter({"IOS_ENABLE_HEVC": "1"})),
+            patch("api.health_api.get_adapter", return_value=_StubAdapter({"IOS_ENABLE_HEVC": "1", "IOS_ENABLE_AVFOUNDATION": "1"})),
             patch("api.health_api._hevc_available", return_value=True),
+            patch("api.health_api._avfoundation_available", return_value=True),
         ):
             with app.test_client() as client:
                 r = client.get("/api/health")
                 self.assertTrue(r.get_json()["data"]["hevc_available"])
+                self.assertTrue(r.get_json()["data"]["avfoundation_available"])
 
     def test_reservation_release_emits_devices_changed(self):
         from services import reservation_service as reservations

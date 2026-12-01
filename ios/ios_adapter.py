@@ -472,6 +472,19 @@ class IOSAdapter:
         device.wda_running = alive
         return alive
 
+    def reconnect_wda_after_usb_switch(self, udid: str) -> None:
+        """Re-attach port forward + WDA after CoreMediaIO switches USB Config 5 -> 6."""
+        if self.check_wda(udid):
+            return
+        _log.info("re-attaching WDA for %s after AVFoundation USB switch", udid)
+        self.port_forward.stop_forward(udid)
+        self._cleanup_failed_wda_proc(udid)
+        with self._lock:
+            controller = state.controllers.pop(udid, None)
+        if controller:
+            controller.close()
+        self.connect(udid)
+
     # ── accessibility quick-toggles (go-ios; works over usbmux, no tunnel) ──
     _ACCESSIBILITY = ("assistivetouch", "voiceover", "zoom")
 
@@ -564,18 +577,25 @@ class IOSAdapter:
             fps=shot_fps,
         )
 
-    @staticmethod
-    def make_screen_transport(udid: str):
-        """Native HEVC over pymobiledevice3's userspace RSD. Not a JPEG provider.
+    def make_screen_transport(self, udid: str, provider: str = "hevc"):
+        """Native encoded screen transport (HEVC over RSD, or macOS AVFoundation H.264).
 
-        WDA must already be up (control stays on usbmux). The transport opens
-        its own tunnel and does not claim the USB device.
+        WDA must already be up (control stays on usbmux unless HEVC HID is active).
         """
-        from ios.screen_transport.hevc_rsd import HevcRsdTransport
-
         device = state.get_device(udid)
         if not device or not device.local_wda_port:
             raise AppError(ErrorCode.WDA_NOT_RUNNING, "Connect the device first")
+        if (provider or "hevc").lower() == "avfoundation":
+            from ios.screen_transport.avfoundation_macos import AvFoundationTransport
+
+            return AvFoundationTransport(
+                udid,
+                device_name=device.name or udid,
+                fps=int(self.config.get("IOS_AVF_FPS", 60)),
+                bitrate=int(self.config.get("IOS_AVF_BITRATE", 4000000)),
+            )
+        from ios.screen_transport.hevc_rsd import HevcRsdTransport
+
         return HevcRsdTransport(udid)
 
     def fallback_provider(self, udid: str, fps: Optional[int] = None) -> BaseScreenProvider:

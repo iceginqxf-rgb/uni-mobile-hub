@@ -14,10 +14,11 @@ export function iosSupportsHevc(version) {
 // lower level some browsers advertise first. Either one is enough to try;
 // the real hvcC is checked again in applyConfig.
 const HEVC_PROBE_CODECS = ["hev1.1.6.L150.B0", "hev1.1.6.L93.B0"];
+const H264_PROBE_CODECS = ["avc1.64002a", "avc1.4d002a", "avc1.42e02a"];
 
-export async function browserSupportsHevc() {
+async function _browserSupportsCodecs(codecs) {
   if (typeof VideoDecoder === "undefined" || !VideoDecoder.isConfigSupported) return false;
-  for (const codec of HEVC_PROBE_CODECS) {
+  for (const codec of codecs) {
     try {
       const res = await VideoDecoder.isConfigSupported({ codec });
       if (res.supported) return true;
@@ -26,6 +27,14 @@ export async function browserSupportsHevc() {
     }
   }
   return false;
+}
+
+export async function browserSupportsHevc() {
+  return _browserSupportsCodecs(HEVC_PROBE_CODECS);
+}
+
+export async function browserSupportsH264() {
+  return _browserSupportsCodecs(H264_PROBE_CODECS);
 }
 
 function toU8(data) {
@@ -47,6 +56,8 @@ export function useHevcStream(udid) {
   const { on, emit } = useSocket();
   const running = ref(false);
   const error = ref("");
+  const provider = ref("");
+  const hidTouch = ref(false);
   let canvas = null;
   let ctx = null;
   let decoder = null;
@@ -182,6 +193,8 @@ export function useHevcStream(udid) {
     active = false;
     closeDecoder();
     running.value = false;
+    provider.value = "";
+    hidTouch.value = false;
     onFallback(serverProvider || "");
   }
 
@@ -210,7 +223,12 @@ export function useHevcStream(udid) {
       }),
       on("stream:started", (d) => {
         if (!active || !d || d.udid !== udid) return;
-        if (d.provider && d.provider !== "hevc") handOff(d.provider);
+        if (d.provider && d.provider !== "hevc" && d.provider !== "avfoundation") {
+          handOff(d.provider);
+          return;
+        }
+        provider.value = d.provider || "hevc";
+        hidTouch.value = Boolean(d.hid_touch);
       }),
       on("stream:error", (d) => {
         if (!active) return;
@@ -230,6 +248,8 @@ export function useHevcStream(udid) {
     handedOff = false;
     active = true;
     running.value = false;
+    provider.value = "";
+    hidTouch.value = false;
     emit("stream:start", { udid, provider: "auto" });
   }
 
@@ -237,6 +257,8 @@ export function useHevcStream(udid) {
     active = false;
     closeDecoder();
     running.value = false;
+    provider.value = "";
+    hidTouch.value = false;
     emit("stream:stop", { udid });
   }
 
@@ -254,5 +276,5 @@ export function useHevcStream(udid) {
   }
 
   bindSocket();
-  return { running, error, bind, setFallback, sendTouch, start, stop, dispose };
+  return { running, error, provider, hidTouch, bind, setFallback, sendTouch, start, stop, dispose };
 }
