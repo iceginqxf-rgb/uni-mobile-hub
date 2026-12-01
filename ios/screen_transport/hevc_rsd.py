@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import struct
 import threading
+import time
 from contextlib import suppress
 from collections.abc import Callable
 from queue import Empty, Full, Queue
@@ -42,6 +43,16 @@ def hevc_api_available() -> bool:
     except ImportError:
         return False
     return True
+
+
+def normalize_hid_xy(nx: float, ny: float) -> tuple[int, int]:
+    """Map normalized [0.0, 1.0] coordinates to UInt16 HID digitizer coordinates (0..65535)."""
+    cx = max(0.0, min(1.0, float(nx)))
+    cy = max(0.0, min(1.0, float(ny)))
+    return (
+        max(0, min(65535, int(round(cx * 65535)))),
+        max(0, min(65535, int(round(cy * 65535)))),
+    )
 
 
 def _schedule(loop: asyncio.AbstractEventLoop, callback: Callable[[], None]) -> None:
@@ -111,6 +122,8 @@ class HevcRsdTransport(BaseScreenTransport):
         self._codec_string: Optional[str] = None
         self._description: Optional[bytes] = None
         self._want_key = False
+        self._hid_queue: Optional[asyncio.Queue[tuple[int, int, int]]] = None
+        self._stream_started_at: float = 0.0
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -164,6 +177,39 @@ class HevcRsdTransport(BaseScreenTransport):
     def health(self) -> bool:
         alive = self._thread is not None and self._thread.is_alive()
         return bool(self._healthy and alive and not self._stop.is_set())
+
+    def supports_hid_touch(self) -> bool:
+        """True when native CoreDevice HID touch dispatch is active on this stream."""
+        return (
+            self.health()
+            and self._loop is not None
+            and self._loop.is_running()
+            and self._hid_queue is not None
+        )
+
+    def send_touch(self, nx: float, ny: float, action: int) -> bool:
+        """Queue a non-blocking touchscreen HID sample onto the active RSD loop."""
+        loop = self._loop
+        queue = self._hid_queue
+        if not self.health() or loop is None or not loop.is_running() or queue is None:
+            return False
+        hid_x, hid_y = normalize_hid_xy(nx, ny)
+        act = int(action)
+
+        def _push() -> None:
+            if queue.full():
+                if act == 2:
+                    return
+                with suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+            with suppress(asyncio.QueueFull):
+                queue.put_nowait((act, hid_x, hid_y))
+
+        try:
+            _schedule(loop, _push)
+            return True
+        except RuntimeError:
+            return False
 
     def request_keyframe(self) -> None:
         loop = self._loop
@@ -228,15 +274,22 @@ class HevcRsdTransport(BaseScreenTransport):
                 local_ssrc = int(cfg.get("RemoteSSRC") or 0)
                 remote_ssrc = int(cfg.get("LocalSSRC") or 0)
                 rtcp_dest = (sender_ip, source_port) if source_port else None
+                self._stream_started_at = time.monotonic()
+                self._hid_queue = asyncio.Queue(maxsize=64)
                 self._healthy = True
                 rtcp_task = None
                 if rtcp_dest and local_ssrc and remote_ssrc:
                     rtcp_task = asyncio.create_task(
                         self._rtcp_loop(transport, rtcp_dest, local_ssrc, remote_ssrc)
                     )
+                hid_task = asyncio.create_task(self._hid_loop(rsd))
                 try:
                     await self._recv_loop(transport, rtcp_dest, local_ssrc, remote_ssrc)
                 finally:
+                    hid_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await hid_task
+                    self._hid_queue = None
                     if rtcp_task is not None:
                         rtcp_task.cancel()
                         with suppress(asyncio.CancelledError):
@@ -257,6 +310,55 @@ class HevcRsdTransport(BaseScreenTransport):
                 continue
             with suppress(Exception):
                 await transport.sendto(build_rtcp_rr(local_ssrc, remote_ssrc, seq), *dest)
+
+    async def _hid_loop(self, rsd) -> None:
+        """Lazily open UniversalHIDServiceService over the active stream's RSD."""
+        from pymobiledevice3.remote.core_device.hid_service import (
+            DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,
+            TOUCHSCREEN_STATE_CONTACT,
+            TOUCHSCREEN_STATE_RELEASE,
+            UniversalHIDServiceService,
+        )
+
+        queue = self._hid_queue
+        if queue is None:
+            return
+        uhs = None
+        try:
+            while not self._stop.is_set():
+                action, hid_x, hid_y = await queue.get()
+                if self._stop.is_set():
+                    break
+                if uhs is None:
+                    # Wait for backboardd to finish binding the HID surface to the live stream.
+                    elapsed = time.monotonic() - self._stream_started_at
+                    if elapsed < 0.3:
+                        await asyncio.sleep(0.3 - elapsed)
+                    uhs = UniversalHIDServiceService(rsd)
+                    await uhs.__aenter__()
+                state_byte = (
+                    TOUCHSCREEN_STATE_RELEASE if action == 1 else TOUCHSCREEN_STATE_CONTACT
+                )
+                try:
+                    await uhs.send_touchscreen(
+                        state_byte,
+                        hid_x,
+                        hid_y,
+                        service_id=DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,
+                    )
+                except Exception as exc:  # noqa: BLE001 — keep video stream alive on HID errors
+                    _log.warning("hevc hid send_touchscreen failed for %s: %s", self.udid[:8], exc)
+                    with suppress(Exception):
+                        await uhs.__aexit__(None, None, None)
+                    uhs = None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("hevc hid loop ended for %s: %s", self.udid[:8], exc)
+        finally:
+            if uhs is not None:
+                with suppress(Exception):
+                    await uhs.__aexit__(None, None, None)
 
     async def _recv_loop(self, transport, rtcp_dest, local_ssrc: int, remote_ssrc: int) -> None:
         from pymobiledevice3.remote.core_device.screen_stream import (

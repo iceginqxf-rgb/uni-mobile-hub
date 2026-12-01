@@ -129,9 +129,9 @@ function onDown(ev) {
   mediaRef.value.setPointerCapture?.(ev.pointerId);
   showRipple(p.x, p.y, true);
 
-  // Android Scrcpy node: stream real-time touch events (DOWN/MOVE/UP) over the
-  // unreliable "input" DataChannel for zero-latency finger tracking.
-  if (props.platform === "android" && props.rtcControl) {
+  // Android Scrcpy / iOS HEVC native HID: stream real-time touch events
+  // (DOWN/MOVE/UP) over the live channel for zero-latency finger tracking.
+  if ((props.platform === "android" || props.hevc) && props.rtcControl) {
     const sent = props.rtcControl({
       type: "touch",
       action: 0,
@@ -304,7 +304,7 @@ function onWheel(ev) {
 function onDblClick(ev) {
   if (!mediaRef.value) return;
   // Live touch tracking already sent both real tap DOWN/UP pairs natively.
-  if (props.platform === "android" && performance.now() - usedLiveTouchAt < 650) return;
+  if ((props.platform === "android" || props.hevc) && performance.now() - usedLiveTouchAt < 650) return;
   const p = point(ev);
   const msg = { type: "doubletap", x: Math.round(p.x), y: Math.round(p.y), display_width: p.w, display_height: p.h, video_width: p.vw, video_height: p.vh };
   if (!(props.rtcControl && props.rtcControl(msg))) doubleTap(msg.x, msg.y, p.w, p.h);

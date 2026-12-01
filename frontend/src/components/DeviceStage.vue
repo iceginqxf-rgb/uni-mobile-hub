@@ -280,6 +280,7 @@ const activeMediaStream = computed(() => {
   return null;
 });
 const activeRtcControl = computed(() => {
+  if (mode.value === "hevc") return hevc.sendTouch;
   if (mode.value === "webrtc") return rtc.sendControl;
   if (mode.value === "scrcpy-rtc") return scrcpyRtc.sendControl;
   return null;

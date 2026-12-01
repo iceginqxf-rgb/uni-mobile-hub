@@ -247,6 +247,12 @@ export function useHevcStream(udid) {
     disposers.length = 0;
   }
 
+  function sendTouch(msg) {
+    if (!running.value || !msg || msg.type !== "touch") return false;
+    emit("control:touch", { udid, ...msg });
+    return true;
+  }
+
   bindSocket();
-  return { running, error, bind, setFallback, start, stop, dispose };
+  return { running, error, bind, setFallback, sendTouch, start, stop, dispose };
 }

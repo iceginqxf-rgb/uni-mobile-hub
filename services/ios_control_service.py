@@ -113,10 +113,70 @@ class IOSControlService:
             sync_service.fanout(udid, "double_tap", {"nx": nx, "ny": ny})
         return {"x": x, "y": y}
 
+    @staticmethod
+    def _resolve_hid_normalized_xy(udid: str, body: dict) -> Optional[Tuple[float, float]]:
+        if body.get("nx") is not None and body.get("ny") is not None:
+            nx, ny = float(body["nx"]), float(body["ny"])
+        else:
+            require(body, "x", "y")
+            x, y = float(body["x"]), float(body["y"])
+            dw = body.get("display_width")
+            dh = body.get("display_height")
+            if dw and dh and float(dw) > 0 and float(dh) > 0:
+                nx, ny = x / float(dw), y / float(dh)
+            else:
+                dev = state.get_device(udid)
+                sw = getattr(dev, "screen_width", None) if dev else None
+                sh = getattr(dev, "screen_height", None) if dev else None
+                if not (sw and sh and float(sw) > 0 and float(sh) > 0):
+                    return None
+                nx, ny = x / float(sw), y / float(sh)
+        return max(0.0, min(1.0, nx)), max(0.0, min(1.0, ny))
+
+    def _fanout_touch(
+        self, udid: str, nx: float, ny: float, action: int, *, skip_sync: bool = False
+    ) -> None:
+        if skip_sync or not sync_service.get_slaves(udid):
+            return
+        now = time.monotonic()
+        if action == 0:
+            self._touch_starts[udid] = (nx, ny, now)
+        elif action == 1:
+            start = self._touch_starts.pop(udid, None)
+            if start is not None:
+                sx, sy, st = start
+                dt = max(0.08, min(1.0, now - st))
+                if math.hypot(nx - sx, ny - sy) < 0.03 and (now - st) < 0.45:
+                    sync_service.fanout(udid, "tap", {"nx": nx, "ny": ny})
+                else:
+                    sync_service.fanout(
+                        udid,
+                        "swipe",
+                        {"nx1": sx, "ny1": sy, "nx2": nx, "ny2": ny, "duration": dt},
+                    )
+
     def touch(self, udid: str, body: dict, *, skip_sync: bool = False) -> dict:
         if body.get("nx") is None or body.get("ny") is None:
             require(body, "x", "y")
         action = int(body.get("action", 0))
+
+        session = state.streams.get(udid)
+        transport = getattr(session, "transport", None) if session else None
+        supports_fn = getattr(transport, "supports_hid_touch", None)
+        if transport is not None and callable(supports_fn) and supports_fn():
+            resolved = self._resolve_hid_normalized_xy(udid, body)
+            if resolved is not None:
+                nx, ny = resolved
+                state.touch(udid)
+                if transport.send_touch(nx, ny, action):
+                    self._fanout_touch(udid, nx, ny, action, skip_sync=skip_sync)
+                    return {
+                        "nx": round(nx, 4),
+                        "ny": round(ny, 4),
+                        "action": action,
+                        "via": "hid",
+                    }
+
         controller = get_adapter().controller(udid)
         x, y = self._resolve_point(udid, controller, body, "x", "y")
         if hasattr(controller, "touch"):
@@ -125,22 +185,7 @@ class IOSControlService:
             controller.tap(x, y)
         if not skip_sync and sync_service.get_slaves(udid):
             nx, ny = self._normalized_xy(udid, controller, x, y)
-            now = time.monotonic()
-            if action == 0:
-                self._touch_starts[udid] = (nx, ny, now)
-            elif action == 1:
-                start = self._touch_starts.pop(udid, None)
-                if start is not None:
-                    sx, sy, st = start
-                    dt = max(0.08, min(1.0, now - st))
-                    if math.hypot(nx - sx, ny - sy) < 0.03 and (now - st) < 0.45:
-                        sync_service.fanout(udid, "tap", {"nx": nx, "ny": ny})
-                    else:
-                        sync_service.fanout(
-                            udid,
-                            "swipe",
-                            {"nx1": sx, "ny1": sy, "nx2": nx, "ny2": ny, "duration": dt},
-                        )
+            self._fanout_touch(udid, nx, ny, action, skip_sync=skip_sync)
         return {"x": x, "y": y, "action": action}
 
     def scroll(self, udid: str, body: dict) -> dict:
