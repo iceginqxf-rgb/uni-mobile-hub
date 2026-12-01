@@ -80,3 +80,11 @@ def test_scan_non_json_returns_empty(monkeypatch):
 
     monkeypatch.setattr(dm, "run_command", fake)
     assert IOSDeviceManager().scan_devices() == []
+
+
+def test_marketing_name_resolves_iphone_and_ipad_models():
+    from ios.device_marketing import marketing_name
+
+    assert marketing_name("iPhone9,2") == "iPhone 7 Plus"
+    assert marketing_name("iPad5,1") == "iPad mini 4"
+    assert marketing_name("UnknownModel99,1") == "UnknownModel99,1"
