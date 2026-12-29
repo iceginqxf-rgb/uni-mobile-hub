@@ -58,6 +58,8 @@ class StreamSession:
         self._stop = threading.Event()
         self._seq = 0
         self.provider_name = getattr(provider, "name", "unknown")
+        self._latest_jpeg: Optional[bytes] = None
+        self._latest_ts: float = 0.0
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -97,6 +99,8 @@ class StreamSession:
                 time.sleep(0.1)
                 continue
             misses = 0
+            self._latest_jpeg = frame
+            self._latest_ts = time.monotonic()
             # Pace output.
             wait = min_interval - (time.perf_counter() - last)
             if wait > 0:
@@ -128,6 +132,13 @@ class StreamSession:
         if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=2)
         _emit_safe("stream:stopped", {"udid": self.udid}, self.udid)
+
+    def latest_jpeg(self, max_age: float = 5.0) -> Optional[bytes]:
+        if self._latest_jpeg is None:
+            return None
+        if (time.monotonic() - self._latest_ts) > max_age:
+            return None
+        return self._latest_jpeg
 
     def status(self) -> dict:
         alive = bool(self._thread and self._thread.is_alive())

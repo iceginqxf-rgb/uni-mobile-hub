@@ -129,3 +129,45 @@ def test_unreachable_maps_to_not_running():
     with pytest.raises(AppError) as ei:
         c.status()
     assert ei.value.code == ErrorCode.WDA_NOT_RUNNING
+
+
+def test_get_window_size_prefers_wda_screen_over_square_window_size():
+    """On iPadOS landscape SpringBoard, /window/size reports 1024x1024 while
+    /wda/screen reports the real oriented bounds (1024x768)."""
+    calls: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls.append(req.url.path)
+        if req.url.path == "/session" and req.method == "POST":
+            return httpx.Response(200, json={"sessionId": "ipad-sess"})
+        if req.url.path.endswith("/wda/screen"):
+            return httpx.Response(200, json={"value": {"screenSize": {"width": 1024, "height": 768}}})
+        if req.url.path.endswith("/window/size"):
+            return httpx.Response(200, json={"value": {"width": 1024, "height": 1024}})
+        return httpx.Response(404, json={})
+
+    c = WDAController("http://127.0.0.1:8100")
+    c._client = httpx.Client(base_url="http://127.0.0.1:8100", transport=httpx.MockTransport(handler))
+    c._session_id = "ipad-sess"
+    assert c.get_window_size() == (1024, 768)
+
+
+def test_get_window_size_falls_back_when_wda_screen_missing():
+    sessions_created = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal sessions_created
+        if req.url.path == "/session" and req.method == "POST":
+            sessions_created += 1
+            return httpx.Response(200, json={"sessionId": "sess-1"})
+        if req.url.path.endswith("/wda/screen"):
+            return httpx.Response(404, json={"value": {"error": "unknown command"}})
+        if req.url.path.endswith("/window/size"):
+            return httpx.Response(200, json={"value": {"width": 390, "height": 844}})
+        return httpx.Response(404, json={})
+
+    c = WDAController("http://127.0.0.1:8100")
+    c._client = httpx.Client(base_url="http://127.0.0.1:8100", transport=httpx.MockTransport(handler))
+    c._session_id = "cached-1"
+    assert c.get_window_size() == (390, 844)
+    assert sessions_created == 0

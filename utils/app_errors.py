@@ -40,6 +40,7 @@ class ErrorCode:
     RESERVATION_DENIED = "RESERVATION_DENIED"
     # Generic fallbacks
     BAD_REQUEST = "BAD_REQUEST"
+    TIMEOUT = "TIMEOUT"
     INTERNAL_ERROR = "INTERNAL_ERROR"
 
 
@@ -58,6 +59,7 @@ _HTTP_STATUS = {
     ErrorCode.CONFLICT: 409,
     ErrorCode.RATE_LIMITED: 429,
     ErrorCode.RESERVATION_DENIED: 403,
+    ErrorCode.TIMEOUT: 504,
 }
 
 

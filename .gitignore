@@ -47,6 +47,9 @@ resources/devimages/
 resources/executable/
 resources/runpath/
 
+# Local compiled helpers (built from tools/*.swift)
+bin/
+
 # Local SQLite databases & iOS signing credentials
 *.db
 *.sqlite*

@@ -61,6 +61,14 @@ class IdleReaper:
             idle = state.idle_seconds(udid)
             if idle <= self.timeout:
                 continue
+            # Keep actively reserved devices alive much longer so agents never
+            # get disconnected mid-workflow between commands.
+            reserved = False
+            with suppress(Exception):
+                from services import reservation_service as reservations
+                reserved = reservations.get(udid) is not None
+            if reserved and idle <= max(self.timeout, 1800):
+                continue
             _log.info("idle auto-release: %s idle %.0fs (>%ds), no viewers — disconnecting",
                       udid, idle, self.timeout)
             try:

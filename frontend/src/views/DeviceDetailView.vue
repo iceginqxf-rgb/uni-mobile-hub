@@ -4,9 +4,48 @@
       <div class="row" style="flex-wrap: wrap">
         <button v-if="!embedded" @click="$emit('back')">{{ t("detail.back") }}</button>
         <h1 style="font-size: 0.98rem">{{ device?.marketing || device?.name || udid }}</h1>
-        <span v-if="device" class="pill mono" :class="(isAndroid ? device.connected : device.wda_running) ? 'on' : 'off'">
-          {{ isAndroid ? `Scrcpy ${device.connected ? t("detail.androidReady") : t("detail.androidDown")}` : `WDA ${device.wda_running ? t("detail.wdaRunning") : t("detail.wdaDown")}` }}
+        <span
+          v-if="device"
+          class="pill mono"
+          :class="isAndroid ? (device.connected ? 'on' : 'off') : (isZeroWdaBadge ? (device.connected ? 'on' : 'off') : (device.wda_running ? 'on' : 'off'))"
+        >
+          {{
+            isAndroid
+              ? `Scrcpy ${device.connected ? t("detail.androidReady") : t("detail.androidDown")}`
+              : (isZeroWdaBadge ? t("detail.zeroWda") : `WDA ${device.wda_running ? t("detail.wdaRunning") : t("detail.wdaDown")}`)
+          }}
         </span>
+        <button
+          v-if="!isAndroid && hidStatus?.configured"
+          type="button"
+          class="pill mono hid-pill"
+          :class="hidPillClass"
+          :title="hidTooltip"
+          :disabled="hidSwitching"
+          @click="cycleHidMode"
+        >
+          {{ hidPillLabel }}
+        </button>
+        <button
+          v-if="!isAndroid && hidStatus?.configured"
+          type="button"
+          class="pill mono hid-pill"
+          :title="t('hid.orientTooltip')"
+          :disabled="hidOrientSwitching"
+          @click="cycleHidOrientation"
+        >
+          {{ t("hid.orientPrefix") }} · {{ hidOrientLabel }}
+        </button>
+        <button
+          v-if="!isAndroid && hidStatus?.configured"
+          type="button"
+          class="pill mono hid-pill"
+          :title="t('hid.healTooltip')"
+          :disabled="hidHealing"
+          @click="runHidHeal"
+        >
+          {{ hidHealing ? t("hid.healing") : t("hid.healBtn") }}
+        </button>
         <span v-if="device?.node_id && device.node_id !== 'local'" class="pill warn mono">{{ device.node_id }}</span>
         <!-- Connection controls live with the WDA status, not in the left column. -->
         <span style="flex: 1 1 auto" />
@@ -64,6 +103,7 @@
         :connected="canCtl && !!device?.connected && !sleeping"
         :more-open="showPanels"
         @toggle-more="showPanels = !showPanels"
+        @open-qr="openQrTab"
       />
 
       <!-- RIGHT control panel — hidden by default, docks as a third column when
@@ -89,6 +129,7 @@
            subscription and fetched lists survive tab switches. -->
       <div class="panel-drawer-body" role="tabpanel">
         <ControlPanel v-show="tab === 'control'" :udid="udid" />
+        <QrPanel v-show="tab === 'qr'" :udid="udid" :active="showPanels && tab === 'qr'" />
         <ReplayPanel v-show="tab === 'replay'" :udid="udid" />
         <AutomationPanel v-if="!isAndroid" v-show="tab === 'automation'" :udid="udid" />
         <AppsPanel v-show="tab === 'apps'" :udid="udid" />
@@ -113,6 +154,7 @@ import DeviceInfoCard from "../components/DeviceInfoCard.vue";
 import ReservationCard from "../components/ReservationCard.vue";
 import QuickActionsCard from "../components/QuickActionsCard.vue";
 import ControlPanel from "../components/ControlPanel.vue";
+import QrPanel from "../components/QrPanel.vue";
 import ReplayPanel from "../components/ReplayPanel.vue";
 import AutomationPanel from "../components/AutomationPanel.vue";
 import AppsPanel from "../components/AppsPanel.vue";
@@ -123,6 +165,8 @@ import IosTaskSwitcherModal from "../components/IosTaskSwitcherModal.vue";
 import { useDevices } from "../composables/useDevices";
 import { useReservations } from "../composables/useReservations";
 import { useTaskSwitcher } from "../composables/useTaskSwitcher";
+import { useToast } from "../composables/useToast";
+import { controlApi } from "../api/control";
 import { useUiI18n } from "../composables/useUiI18n";
 
 const props = defineProps({
@@ -135,9 +179,138 @@ const props = defineProps({
 const emit = defineEmits(["back", "select", "wake"]);
 
 const { t } = useUiI18n();
-const { devices, connect, disconnect } = useDevices();
+const { push: pushToast } = useToast();
+const { devices, connect, disconnect, zeroWda } = useDevices();
 const { canControl } = useReservations();
 const { taskSwitcherUdid, closeTaskSwitcher } = useTaskSwitcher();
+const hidStatus = ref(null);
+const hidSwitching = ref(false);
+const hidOrientSwitching = ref(false);
+const hidHealing = ref(false);
+let hidPollTimer = null;
+let hidPollStopped = false;
+const isZeroWdaBadge = computed(
+  () => !isAndroid.value && zeroWda.value && !!hidStatus.value?.configured && !device.value?.wda_running,
+);
+
+function clearHidPoll() {
+  if (hidPollTimer) {
+    clearTimeout(hidPollTimer);
+    hidPollTimer = null;
+  }
+}
+
+function scheduleHidPoll() {
+  clearHidPoll();
+  if (hidPollStopped || isAndroid.value || !hidStatus.value?.configured) return;
+  const delay = hidStatus.value.ble_connected ? 15000 : 4000;
+  hidPollTimer = setTimeout(async () => {
+    if (hidPollStopped) return;
+    await loadHidStatus(true);
+    scheduleHidPoll();
+  }, delay);
+}
+
+async function loadHidStatus(refresh = false) {
+  if (isAndroid.value || !props.udid) {
+    hidStatus.value = null;
+    clearHidPoll();
+    return;
+  }
+  try {
+    hidStatus.value = await controlApi.getHidStatus(props.udid, refresh);
+  } catch {
+    hidStatus.value = null;
+  }
+}
+
+const hidPillClass = computed(() => {
+  const st = hidStatus.value;
+  if (!st?.configured) return "off";
+  if (st.mode === "wda") return "warn";
+  return st.active_channel === "hid" ? "on" : "off";
+});
+
+const hidPillLabel = computed(() => {
+  const st = hidStatus.value;
+  if (!st?.configured) return "";
+  if (st.mode === "wda") return "HID · WDA";
+  if (st.active_channel === "hid") {
+    return `HID · ${st.mode === "hid" ? t("hid.forced") : t("hid.connected")}`;
+  }
+  return `HID · ${t("hid.offline")}`;
+});
+
+const hidTooltip = computed(() => {
+  const st = hidStatus.value;
+  if (!st?.configured) return "";
+  const parts = [];
+  if (st.ble_name) parts.push(st.ble_name);
+  if (st.fw_version) parts.push(`v${st.fw_version}`);
+  if (typeof st.rssi === "number") parts.push(`${st.rssi} dBm`);
+  parts.push(t("hid.clickToSwitch"));
+  return parts.join(" · ");
+});
+
+async function cycleHidMode() {
+  if (!hidStatus.value?.configured || hidSwitching.value) return;
+  const order = ["auto", "wda", "hid"];
+  const cur = hidStatus.value.mode || "auto";
+  const next = order[(order.indexOf(cur) + 1) % order.length];
+  hidSwitching.value = true;
+  try {
+    hidStatus.value = await controlApi.setHidMode(props.udid, next);
+    pushToast(t("hid.modeSwitched", { mode: next.toUpperCase() }), "ok");
+  } catch (e) {
+    pushToast(e?.message || t("errors.generic"), "err");
+  } finally {
+    hidSwitching.value = false;
+  }
+}
+
+const ORIENT_LABEL_KEYS = {
+  auto: "hid.orientAuto",
+  portrait: "hid.orientPortrait",
+  landscape_right: "hid.orientLandscapeRight",
+  landscape_left: "hid.orientLandscapeLeft",
+  portrait_upside_down: "hid.orientUpsideDown",
+};
+
+const hidOrientLabel = computed(() => {
+  const o = hidStatus.value?.orientation || "auto";
+  return t(ORIENT_LABEL_KEYS[o] || "hid.orientAuto");
+});
+
+async function cycleHidOrientation() {
+  if (!hidStatus.value?.configured || hidOrientSwitching.value) return;
+  const order = ["auto", "landscape_right", "landscape_left", "portrait"];
+  const cur = hidStatus.value.orientation || "auto";
+  const next = order[(order.indexOf(cur) + 1) % order.length];
+  hidOrientSwitching.value = true;
+  try {
+    hidStatus.value = await controlApi.setHidOrientation(props.udid, next);
+    pushToast(t("hid.orientSwitched", { orient: t(ORIENT_LABEL_KEYS[next] || "hid.orientAuto") }), "ok");
+  } catch (e) {
+    pushToast(e?.message || t("errors.generic"), "err");
+  } finally {
+    hidOrientSwitching.value = false;
+  }
+}
+
+async function runHidHeal() {
+  if (!hidStatus.value?.configured || hidHealing.value) return;
+  hidHealing.value = true;
+  try {
+    const res = await controlApi.hidHeal(props.udid, { full: true, refresh_zoom: true });
+    if (res?.hid) hidStatus.value = res.hid;
+    if (res?.ok) pushToast(t("hid.healOk"), "ok");
+    else pushToast(t("hid.healWarn"), "err");
+  } catch (e) {
+    pushToast(e?.message || t("errors.generic"), "err");
+  } finally {
+    hidHealing.value = false;
+  }
+}
 // May the current user operate this device? Admins bypass; a normal user must
 // hold its reservation. Gates auto-connect + the 连接 button so a normal user
 // is steered to 占用 first (the ReservationCard) rather than hitting a 403.
@@ -148,9 +321,14 @@ const disconnecting = ref(false);
 
 const showPanels = ref(false); // right control drawer — hidden until "更多" is pressed
 const tab = ref("control");
+function openQrTab() {
+  showPanels.value = true;
+  tab.value = "qr";
+}
 const tabs = computed(() =>
   [
     { key: "control", label: t("control.title") },
+    { key: "qr", label: t("qr.tab") },
     { key: "replay", label: t("replay.tab") },
     { key: "automation", label: t("automation.title") },
     { key: "apps", label: t("apps.title") },
@@ -199,11 +377,14 @@ async function disconnectDevice() {
   }
 }
 
-onMounted(() => {
+onMounted(async () => {
+  hidPollStopped = false;
   // Connect (auto-launch tunnel + WDA) only when the device was explicitly
   // opened/selected. The default-landing fallback stays idle to avoid eagerly
   // streaming a device nobody asked for (host-side encode is expensive).
   if (props.autoConnect && canCtl.value && !device.value?.connected) connectDevice();
+  await loadHidStatus();
+  scheduleHidPoll();
 });
 
 // Claiming 占用 immediately unlocks & auto-connects the device in one click.
@@ -211,11 +392,16 @@ watch(canCtl, (ok, prev) => {
   if (ok && !prev && !device.value?.connected) connectDevice();
 });
 
-watch(() => props.udid, () => {
+watch(() => props.udid, async () => {
   closeTaskSwitcher();
+  clearHidPoll();
+  await loadHidStatus();
+  scheduleHidPoll();
 });
 
 onUnmounted(() => {
+  hidPollStopped = true;
+  clearHidPoll();
   closeTaskSwitcher();
 });
 </script>
@@ -261,4 +447,6 @@ onUnmounted(() => {
 }
 .tab:hover:not(.active) { color: var(--text); background: transparent; }
 .tab.active { color: var(--text); font-weight: 650; box-shadow: inset 0 -2px 0 var(--primary); }
+.hid-pill { min-height: 22px; padding: 1px 8px; cursor: pointer; font-size: 0.72rem; }
+.hid-pill:hover { filter: brightness(1.12); }
 </style>

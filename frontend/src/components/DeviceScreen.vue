@@ -117,8 +117,8 @@ function point(ev) {
     y,
     w: rect.width,
     h: rect.height,
-    vw: el.videoWidth || el.naturalWidth || 0,
-    vh: el.videoHeight || el.naturalHeight || 0,
+    vw: el.videoWidth || el.naturalWidth || (el.tagName === "CANVAS" ? el.width : 0) || 0,
+    vh: el.videoHeight || el.naturalHeight || (el.tagName === "CANVAS" ? el.height : 0) || 0,
   };
 }
 
@@ -157,7 +157,8 @@ function onMove(ev) {
   showRipple(p.x, p.y, true);
   if (!liveTouch || !props.rtcControl) return;
   const now = performance.now();
-  if (now - lastMoveAt < 16) return;
+  const minGap = props.hevc && props.platform !== "android" ? 24 : 16;
+  if (now - lastMoveAt < minGap) return;
   lastMoveAt = now;
   props.rtcControl({
     type: "touch",
@@ -238,12 +239,12 @@ function onUp(ev) {
 
   if (dist <= TAP_MAX_DIST && dt <= TAP_MAX_MS) {
     const msg = { type: "tap", x: Math.round(p.x), y: Math.round(p.y), display_width: p.w, display_height: p.h, video_width: p.vw, video_height: p.vh };
-    if (!(props.rtcControl && props.rtcControl(msg))) tap(msg.x, msg.y, p.w, p.h);
+    if (!(props.rtcControl && props.rtcControl(msg))) tap(msg.x, msg.y, p.w, p.h, p.vw, p.vh);
     _recordGesture(start, p, dt);
   } else if (dist <= TAP_MAX_DIST && dt >= LONG_PRESS_MS) {
     const dur = Math.min(3.0, dt / 1000);
     const msg = { type: "longpress", x: Math.round(p.x), y: Math.round(p.y), display_width: p.w, display_height: p.h, video_width: p.vw, video_height: p.vh, duration: dur };
-    if (!(props.rtcControl && props.rtcControl(msg))) longPress(msg.x, msg.y, p.w, p.h, dur);
+    if (!(props.rtcControl && props.rtcControl(msg))) longPress(msg.x, msg.y, p.w, p.h, dur, p.vw, p.vh);
     _recordGesture(start, p, dt);
   } else {
     const dur = Math.min(1.0, Math.max(0.1, dt / 1000));
@@ -260,7 +261,7 @@ function onUp(ev) {
       duration: dur,
     };
     if (!(props.rtcControl && props.rtcControl(msg)))
-      swipe(msg.x1, msg.y1, msg.x2, msg.y2, p.w, p.h, dur);
+      swipe(msg.x1, msg.y1, msg.x2, msg.y2, p.w, p.h, dur, 0, p.vw, p.vh);
     _recordGesture(start, p, dt);
   }
   start = null;
@@ -307,7 +308,7 @@ function onDblClick(ev) {
   if ((props.platform === "android" || props.hevc) && performance.now() - usedLiveTouchAt < 650) return;
   const p = point(ev);
   const msg = { type: "doubletap", x: Math.round(p.x), y: Math.round(p.y), display_width: p.w, display_height: p.h, video_width: p.vw, video_height: p.vh };
-  if (!(props.rtcControl && props.rtcControl(msg))) doubleTap(msg.x, msg.y, p.w, p.h);
+  if (!(props.rtcControl && props.rtcControl(msg))) doubleTap(msg.x, msg.y, p.w, p.h, p.vw, p.vh);
   if (p.w && p.h) {
     recordAction(props.udid, { type: "doubletap", nx: p.x / p.w, ny: p.y / p.h });
   }

@@ -55,7 +55,7 @@
         </div>
         <div class="sp-body">
           <template v-if="canControl(udid)">
-            <DeviceStage v-if="devOf(udid)?.connected" :key="udid" :udid="udid" :connected="true" :fill-pane="true" />
+            <DeviceStage v-if="devOf(udid)?.connected" :key="udid" :udid="udid" :connected="true" :fill-pane="true" @open-qr="$emit('open-qr', udid)" />
             <div v-else class="sp-gate">
               <button class="primary" :disabled="busy[udid]" @click="connectOne(udid)">
                 {{ busy[udid] ? t("detail.connecting") : t("detail.connect") }}
@@ -98,7 +98,7 @@ const props = defineProps({
   ratio: { type: Number, default: 0.5 },
   focusedUdid: { type: String, default: "" },
 });
-const emit = defineEmits(["focus", "replace", "remove", "resize-ratio", "open-single"]);
+const emit = defineEmits(["focus", "replace", "remove", "resize-ratio", "open-single", "open-qr"]);
 
 const { t } = useUiI18n();
 const { connect } = useDevices();

@@ -134,3 +134,62 @@ def terminate(udid: str):
     body = _body()
     require(body, "bundle_id")
     return _svc.terminate_app(udid, str(body["bundle_id"]))
+
+
+@bp.get("/<udid>/hid")
+@api
+def hid_status(udid: str):
+    refresh = request.args.get("refresh") == "1"
+    return _svc.hid_status(udid, refresh=refresh)
+
+
+@bp.post("/<udid>/hid/mode")
+@api
+def hid_mode(udid: str):
+    state.touch(udid)
+    body = _body()
+    require(body, "mode")
+    return _svc.set_hid_mode(udid, str(body["mode"]))
+
+
+@bp.post("/<udid>/hid/orientation")
+@api
+def hid_orientation(udid: str):
+    state.touch(udid)
+    body = _body()
+    require(body, "orientation")
+    return _svc.set_hid_orientation(udid, str(body["orientation"]))
+
+
+@bp.post("/<udid>/hid/heal")
+@api
+def hid_heal(udid: str):
+    state.touch(udid)
+    body = _body()
+    return _svc.hid_heal(
+        udid,
+        full=bool(body.get("full", True)),
+        refresh_zoom=bool(body.get("refresh_zoom", True)),
+    )
+
+
+@bp.post("/<udid>/hid/unlock")
+@api
+def hid_unlock(udid: str):
+    state.touch(udid)
+    body = _body()
+    return _svc.hid_unlock(udid, str(body.get("passcode") or ""))
+
+
+@bp.post("/<udid>/hid/combo")
+@api
+def hid_combo(udid: str):
+    state.touch(udid)
+    body = _body()
+    require(body, "key")
+    return _svc.hid_combo(
+        udid,
+        body.get("modifiers") or [],
+        str(body["key"]),
+        int(body.get("hold_ms") or 40),
+    )

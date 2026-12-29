@@ -40,12 +40,15 @@ def resolve_screen_provider(
     default: str = "mjpeg",
     *,
     avfoundation_enabled: bool = False,
+    zero_wda: bool = False,
 ) -> str:
     """Map a client request onto ``hevc`` / ``avfoundation`` / ``mjpeg`` / ``screenshot``.
 
-    ``auto`` (and an explicit ``hevc`` on an older phone) uses ``avfoundation``
-    when enabled on macOS for iOS < 27, otherwise ``mjpeg``.
+    In ``zero_wda`` mode with AVFoundation enabled, always prefer
+    ``avfoundation`` regardless of iOS version (no WDA/DDI/go-ios needed).
     """
+    if zero_wda and avfoundation_enabled:
+        return "avfoundation"
     name = (requested or default or "mjpeg").strip().lower()
     fallback_below_27 = "avfoundation" if avfoundation_enabled else "mjpeg"
     if name == "auto":

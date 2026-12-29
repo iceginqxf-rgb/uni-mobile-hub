@@ -16,6 +16,7 @@ from typing import List, Optional
 
 from ios.device_manager import IOSDeviceManager
 from ios.device_models import IOSDevice
+from ios.esp32_hid import esp32_hid_registry
 from ios.port_forward import IOSPortForward
 from ios.screen_provider.base_provider import BaseScreenProvider
 from ios.screen_provider.wda_mjpeg import WdaMjpegProvider
@@ -48,6 +49,7 @@ class IOSAdapter:
         self.wda_remote_port = int(config.get("IOS_WDA_REMOTE_PORT", 8100))
         self.wda_timeout = float(config.get("IOS_WDA_TIMEOUT", 15))
         self.auto_launch_wda = str(config.get("IOS_AUTO_LAUNCH_WDA", "0")) == "1"
+        self.zero_wda = str(config.get("IOS_ZERO_WDA", "0")) == "1"
         self.wda_launcher = WDALauncher(
             bundle_id=config.get(
                 "IOS_WDA_BUNDLE_ID",
@@ -127,6 +129,10 @@ class IOSAdapter:
         with self._connect_lock(udid):
             return self._connect_unlocked(udid)
 
+    def is_zero_wda(self, udid: str) -> bool:
+        """True when Zero-WDA mode is enabled and this device has an ESP32-HID board."""
+        return bool(self.zero_wda and esp32_hid_registry.is_configured(udid))
+
     def _connect_unlocked(self, udid: str) -> IOSDevice:
         device = state.get_device(udid)
         if not device:
@@ -135,6 +141,24 @@ class IOSAdapter:
             device = state.get_device(udid)
         if not device:
             raise AppError(ErrorCode.NO_IOS_DEVICE, f"Device {udid} not found")
+
+        if self.is_zero_wda(udid):
+            # Pure Zero-WDA mode: no port-forward, no DDI mount, no runwda, no 8100 port.
+            with suppress(Exception):
+                esp32_hid_registry.status(udid, refresh=True)
+            device.wda_running = False
+            device.local_wda_port = None
+            device.screen_provider = "avfoundation"
+            if not device.screen_width or not device.screen_height:
+                label = f"{device.product_type or ''} {device.name or ''}".lower()
+                if "ipad" in label:
+                    device.screen_width, device.screen_height = 768, 1024
+                else:
+                    device.screen_width, device.screen_height = 390, 844
+            state.touch(udid)
+            device.connected = True
+            _log.info("connected %s in Zero-WDA mode (AVFoundation + ESP32-HID)", udid[:8])
+            return device
 
         handle = self.port_forward.start_forward(
             udid, remote_port=self.wda_remote_port
@@ -464,6 +488,8 @@ class IOSAdapter:
         state.forget(udid)  # clear idle/viewer bookkeeping for the released device
 
     def check_wda(self, udid: str) -> bool:
+        if self.is_zero_wda(udid):
+            return False
         device = state.get_device(udid)
         if not device or not device.local_wda_port:
             return False
@@ -580,12 +606,14 @@ class IOSAdapter:
     def make_screen_transport(self, udid: str, provider: str = "hevc"):
         """Native encoded screen transport (HEVC over RSD, or macOS AVFoundation H.264).
 
-        WDA must already be up (control stays on usbmux unless HEVC HID is active).
+        In Zero-WDA mode, AVFoundation runs with no WDA port forward at all.
         """
         device = state.get_device(udid)
-        if not device or not device.local_wda_port:
+        zero = self.is_zero_wda(udid)
+        if not device or (not device.local_wda_port and not (zero and device.connected)):
             raise AppError(ErrorCode.WDA_NOT_RUNNING, "Connect the device first")
-        if (provider or "hevc").lower() == "avfoundation":
+        eff_provider = "avfoundation" if zero else (provider or "hevc").lower()
+        if eff_provider == "avfoundation":
             from ios.screen_transport.avfoundation_macos import AvFoundationTransport
 
             exclude_names = [

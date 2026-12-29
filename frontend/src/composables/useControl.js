@@ -28,36 +28,40 @@ export function useControl(udid) {
     }
   }
 
-  function tap(x, y, displayWidth, displayHeight) {
+  function tap(x, y, displayWidth, displayHeight, videoWidth = 0, videoHeight = 0) {
     return _touch(() =>
       controlApi.tap(udid, {
         x, y, display_width: displayWidth, display_height: displayHeight,
+        ...(videoWidth > 0 && videoHeight > 0 ? { video_width: videoWidth, video_height: videoHeight } : {}),
       }),
     );
   }
 
-  function swipe(x1, y1, x2, y2, displayWidth, displayHeight, duration = 0.3, holdEnd = 0) {
+  function swipe(x1, y1, x2, y2, displayWidth, displayHeight, duration = 0.3, holdEnd = 0, videoWidth = 0, videoHeight = 0) {
     return _touch(() =>
       controlApi.swipe(udid, {
         x1, y1, x2, y2,
         display_width: displayWidth, display_height: displayHeight, duration,
         ...(holdEnd > 0 ? { hold_end: holdEnd } : {}),
+        ...(videoWidth > 0 && videoHeight > 0 ? { video_width: videoWidth, video_height: videoHeight } : {}),
       }),
     );
   }
 
-  function doubleTap(x, y, displayWidth, displayHeight) {
+  function doubleTap(x, y, displayWidth, displayHeight, videoWidth = 0, videoHeight = 0) {
     return _touch(() =>
       controlApi.doubleTap(udid, {
         x, y, display_width: displayWidth, display_height: displayHeight,
+        ...(videoWidth > 0 && videoHeight > 0 ? { video_width: videoWidth, video_height: videoHeight } : {}),
       }),
     );
   }
 
-  function longPress(x, y, displayWidth, displayHeight, duration = 0.8) {
+  function longPress(x, y, displayWidth, displayHeight, duration = 0.8, videoWidth = 0, videoHeight = 0) {
     return _touch(() =>
       controlApi.longPress(udid, {
         x, y, display_width: displayWidth, display_height: displayHeight, duration,
+        ...(videoWidth > 0 && videoHeight > 0 ? { video_width: videoWidth, video_height: videoHeight } : {}),
       }),
     );
   }
@@ -79,10 +83,10 @@ export function useControl(udid) {
     }
   }
 
-  async function input(text) {
+  async function input(text, method = "keystroke") {
     error.value = "";
     try {
-      await controlApi.input(udid, text);
+      await controlApi.input(udid, text, method);
       recordAction(udid, { type: "text", text });
     } catch (e) {
       error.value = e.message;
@@ -177,8 +181,47 @@ export function useControl(udid) {
     }
   }
 
+  async function getHidStatus(refresh = false) {
+    try {
+      return await controlApi.getHidStatus(udid, refresh);
+    } catch {
+      return { configured: false, mode: "wda", active_channel: "wda", online: false, ble_connected: false };
+    }
+  }
+
+  async function setHidMode(mode) {
+    error.value = "";
+    try {
+      return await controlApi.setHidMode(udid, mode);
+    } catch (e) {
+      error.value = e.message;
+      throw e;
+    }
+  }
+
+  async function hidUnlock(passcode = "") {
+    error.value = "";
+    try {
+      return await controlApi.hidUnlock(udid, passcode);
+    } catch (e) {
+      error.value = e.message;
+      throw e;
+    }
+  }
+
+  async function hidCombo(modifiers, key, holdMs = 40) {
+    error.value = "";
+    try {
+      return await controlApi.hidCombo(udid, modifiers, key, holdMs);
+    } catch (e) {
+      error.value = e.message;
+      throw e;
+    }
+  }
+
   return {
     error, lastScreenshot, tap, swipe, longPress, doubleTap, input, pressButton, sendKey,
     accessibility, getAlert, alertAction, pushClipboard, pullClipboard, screenshot, launch, terminate,
+    getHidStatus, setHidMode, hidUnlock, hidCombo,
   };
 }

@@ -60,6 +60,7 @@ def load_config() -> dict:
         "REMOTE_NODES": g("REMOTE_NODES", ""),
         "NODE_API_TOKEN": g("NODE_API_TOKEN", ""),
         "AGENT_API_TOKEN": g("AGENT_API_TOKEN", ""),
+        "QR_PUBLIC_BASE_URL": g("QR_PUBLIC_BASE_URL", ""),
         "IOS_COMMAND_TIMEOUT": int(g("IOS_COMMAND_TIMEOUT", "15")),
         "IOS_WDA_REMOTE_PORT": int(g("IOS_WDA_REMOTE_PORT", "8100")),
         "IOS_LOCAL_PORT_START": int(g("IOS_LOCAL_PORT_START", "18100")),
@@ -94,6 +95,11 @@ def load_config() -> dict:
         "IOS_ENABLE_AVFOUNDATION": g("IOS_ENABLE_AVFOUNDATION", "0"),
         "IOS_AVF_FPS": int(g("IOS_AVF_FPS", "60")),
         "IOS_AVF_BITRATE": int(g("IOS_AVF_BITRATE", "4000000")),
+        "IOS_ESP32_HID_MAP": g("IOS_ESP32_HID_MAP", ""),
+        "IOS_ESP32_HID_DEFAULT_MODE": g("IOS_ESP32_HID_DEFAULT_MODE", "auto"),
+        "IOS_ESP32_HID_TIMEOUT": float(g("IOS_ESP32_HID_TIMEOUT", "3.0")),
+        "IOS_ZERO_WDA": g("IOS_ZERO_WDA", "0"),
+        "IOS_ESP32_HID_HUMANIZE": g("IOS_ESP32_HID_HUMANIZE", "1"),
         # WebRTC software re-encode bitrate cap (bps) — a ceiling; REMB throttles
         # below it on limited bandwidth. aiortc's 3 Mbps default blurs full-retina
         # motion; ~6 Mbps is a safe sharper default. Host-side libx264 (won't crash
@@ -200,6 +206,8 @@ def _install_auth_gate(flask_app: Flask) -> None:
         if not path.startswith("/api/") or request.method == "OPTIONS":
             return None
         if path in _PUBLIC_API:
+            return None
+        if request.method == "GET" and path.startswith("/api/qr/public/"):
             return None
         user = auth_service.current_user()
         if user is None:

@@ -397,6 +397,33 @@ class AdbClient:
             err = ((res.stderr or "") + " " + (res.stdout or "")).strip()
             raise AppError(ErrorCode.BAD_REQUEST, f"adb push failed: {err[:200]}", {"dst": dst})
 
+    def push_to_gallery(self, serial: str, local_path: str, filename: str) -> str:
+        """Push an image to /sdcard/Pictures/UniMobileHub and trigger MediaStore indexing."""
+        safe_name = os.path.basename((filename or "").replace("\\", "/")).strip() or "qr.png"
+        gallery_dir = "/sdcard/Pictures/UniMobileHub"
+        self.shell(serial, f"mkdir -p {_quote_arg(gallery_dir)}", timeout=10)
+        dst = f"{gallery_dir}/{safe_name}"
+        self.push_file(serial, local_path, dst)
+        # Best-effort MediaStore indexing so 微信/抖音/小红书/快手 相册 shows it immediately.
+        self.shell(
+            serial,
+            f"content call --uri content://media/external/file --method scan_file --arg {_quote_arg(dst)}",
+            timeout=10,
+        )
+        self.shell(
+            serial,
+            f"am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d {_quote_arg('file://' + dst)}",
+            timeout=10,
+        )
+        return dst
+
+    def open_url(self, serial: str, url: str) -> None:
+        """Open a URL or app deep link on Android via ACTION_VIEW intent."""
+        out = self.shell(serial, f"am start -a android.intent.action.VIEW -d {_quote_arg(url)}", timeout=10)
+        low = (out or "").lower()
+        if "error:" in low or "unable to resolve intent" in low:
+            raise AppError(ErrorCode.BAD_REQUEST, f"failed to open url on Android: {out[:200]}")
+
     def logcat_popen(self, serial: str, level: str = "I") -> subprocess.Popen:
         lvl = (level or "I").strip().upper()[:1] or "I"
         cmd = self._build_cmd(serial, ["logcat", "-v", "time", f"*:{lvl}"])

@@ -27,6 +27,17 @@
           CLIP
         </button>
         <button
+          v-if="connected"
+          type="button"
+          class="card-kb-btn mono"
+          :class="{ active: kbDirect }"
+          :title="t('control.kbDirectHint')"
+          :aria-label="t('control.kbDirect')"
+          @click="kbDirect = !kbDirect"
+        >
+          KB
+        </button>
+        <button
           type="button"
           class="card-rec-btn mono"
           :class="{ active: rec.recording.value }"
@@ -104,6 +115,9 @@
       <button v-if="!isAndroid" class="card-action" :title="t('control.lock')" @click="ctrl.pressButton('lock')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></svg>
       </button>
+      <button v-if="!isAndroid" class="card-action" :title="t('control.wake')" @click="ctrl.pressButton('wake')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" /></svg>
+      </button>
       <!-- D-pad — summoned as a floating pad above the footer -->
       <button class="card-action" :class="{ active: dpadOpen }" :title="t('quick.dpad')" @click="dpadOpen = !dpadOpen">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v4M12 17v4M3 12h4M17 12h4" /><path d="m9 6 3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3" /></svg>
@@ -121,11 +135,64 @@
       <button class="card-action" :title="t('control.volDown')" @click="ctrl.pressButton('volumedown')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z" /><path d="M16 9a4 4 0 0 1 0 6" /></svg>
       </button>
+      <button class="card-action" :title="t('qr.quickBtn')" @click="emit('open-qr')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="3" width="7" height="7" rx="1" />
+          <rect x="14" y="3" width="7" height="7" rx="1" />
+          <rect x="3" y="14" width="7" height="7" rx="1" />
+          <path d="M14 14h3v3h-3zM20 14v3M14 20h6M20 19v1" />
+        </svg>
+      </button>
       <!-- "更多" — reveals the right-side control drawer (control/automation/apps/files/logs) -->
       <button class="card-action" :class="{ active: moreOpen }" :title="t('control.more')" @click="emit('toggle-more')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="8" x2="20" y2="8" /><line x1="4" y1="16" x2="20" y2="16" /><circle cx="9" cy="8" r="2" fill="currentColor" stroke="none" /><circle cx="15" cy="16" r="2" fill="currentColor" stroke="none" /></svg>
       </button>
     </footer>
+
+    <div v-if="connected" class="stage-input-bar">
+      <input
+        v-model="inlineText"
+        type="text"
+        class="stage-inline-input"
+        :placeholder="t('control.inlinePlaceholder')"
+        :disabled="inlineSending"
+        @keydown.enter.prevent="sendInlineText('keystroke')"
+        @keydown.stop
+      />
+      <button
+        type="button"
+        class="stage-inline-btn primary"
+        :disabled="!inlineText || inlineSending"
+        @click="sendInlineText('keystroke')"
+      >
+        {{ t("control.send") }}
+      </button>
+      <button
+        v-if="!isAndroid"
+        type="button"
+        class="stage-inline-btn"
+        :disabled="!inlineText || inlineSending"
+        @click="sendInlineText('paste')"
+      >
+        {{ t("control.pasteSend") }}
+      </button>
+      <button
+        type="button"
+        class="stage-inline-key"
+        :title="t('control.backspace')"
+        @click="ctrl.sendKey('backspace')"
+      >
+        ⌫
+      </button>
+      <button
+        type="button"
+        class="stage-inline-key"
+        :title="t('control.return')"
+        @click="ctrl.sendKey('enter')"
+      >
+        ↵
+      </button>
+    </div>
 
     <p v-if="activeError" class="banner err" style="margin: 0; border-radius: 0">
       {{ activeError }}
@@ -198,6 +265,7 @@ import { useClipboardSync } from "../composables/useClipboardSync";
 import { useToast } from "../composables/useToast";
 import { openTaskSwitcher } from "../composables/useTaskSwitcher";
 import { useUiI18n } from "../composables/useUiI18n";
+import { useSocket } from "../composables/useSocket";
 
 const { t } = useUiI18n();
 const { push: pushToast } = useToast();
@@ -209,7 +277,7 @@ const props = defineProps({
   moreOpen: { type: Boolean, default: false }, // highlight footer "更多" when drawer is open
   fillPane: { type: Boolean, default: false }, // stretch inside split pane
 });
-const emit = defineEmits(["toggle-more"]);
+const emit = defineEmits(["toggle-more", "open-qr"]);
 
 const isFullscreen = ref(false);
 async function toggleFullscreen() {
@@ -249,15 +317,87 @@ function onFullscreenCmd(ev) {
 function onRecordCmd(ev) {
   if (ev.detail?.udid === props.udid) toggleRecording();
 }
+const inlineText = ref("");
+const inlineSending = ref(false);
+const kbDirect = ref(false);
+
+async function sendInlineText(method = "keystroke") {
+  if (!inlineText.value || inlineSending.value) return;
+  inlineSending.value = true;
+  try {
+    await ctrl.input(inlineText.value, method);
+    if (!ctrl.error.value) {
+      inlineText.value = "";
+    } else {
+      pushToast(ctrl.error.value, "err");
+    }
+  } finally {
+    inlineSending.value = false;
+  }
+}
+
+const DIRECT_KEY_MAP = {
+  Backspace: "backspace",
+  Enter: "enter",
+  Tab: "tab",
+  Escape: "escape",
+  ArrowUp: "up",
+  ArrowDown: "down",
+  ArrowLeft: "left",
+  ArrowRight: "right",
+};
+
+function onDirectKeyDown(ev) {
+  if (!kbDirect.value || !props.connected || props.compact) return;
+  if (ev.isComposing || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  const ae = document.activeElement;
+  if (
+    ae &&
+    (["INPUT", "TEXTAREA", "SELECT"].includes(ae.tagName) || ae.isContentEditable)
+  ) {
+    return;
+  }
+  const mapped = DIRECT_KEY_MAP[ev.key];
+  if (mapped) {
+    ev.preventDefault();
+    ctrl.sendKey(mapped);
+    return;
+  }
+  if (ev.key.length === 1) {
+    const code = ev.key.charCodeAt(0);
+    if (code >= 0x20 && code <= 0x7e) {
+      ev.preventDefault();
+      ctrl.input(ev.key, "keystroke");
+    }
+  }
+}
+
 onMounted(() => {
   document.addEventListener("fullscreenchange", onNativeFullscreenChange);
   window.addEventListener("keydown", onFullscreenKey);
+  window.addEventListener("keydown", onDirectKeyDown);
   window.addEventListener("umh:fullscreen", onFullscreenCmd);
   window.addEventListener("umh:record", onRecordCmd);
 });
 defineExpose({ toggleFullscreen });
 
-const { devices, webrtcEnabled, hevcAvailable, avfoundationAvailable } = useDevices();
+const { devices, webrtcEnabled, hevcAvailable, avfoundationAvailable, zeroWda } = useDevices();
+const { on: sockOn, emit: sockEmit } = useSocket();
+
+let lastControlErrAt = 0;
+const offControlError = sockOn("control:error", (d) => {
+  if (d?.udid && d.udid !== props.udid) return;
+  const now = performance.now();
+  if (now - lastControlErrAt < 2500) return;
+  lastControlErrAt = now;
+  pushToast(d?.message || t("errors.generic"), "err");
+});
+
+function sendHidTouch(msg) {
+  if (!msg || msg.type !== "touch") return false;
+  sockEmit("control:touch", { udid: props.udid, ...msg });
+  return true;
+}
 
 const stream = useStream(props.udid);
 const rtc = useWebRTC(props.udid);
@@ -280,7 +420,11 @@ const activeMediaStream = computed(() => {
   return null;
 });
 const activeRtcControl = computed(() => {
-  if (mode.value === "hevc") return hevc.hidTouch.value ? hevc.sendTouch : null;
+  if (mode.value === "hevc") {
+    if (hevc.hidTouch.value) return hevc.sendTouch;
+    if (!isAndroid.value && zeroWda.value) return sendHidTouch;
+    return null;
+  }
   if (mode.value === "webrtc") return rtc.sendControl;
   if (mode.value === "scrcpy-rtc") return scrcpyRtc.sendControl;
   return null;
@@ -331,6 +475,7 @@ function useWebRtc() {
 }
 
 function leaveHevc(serverProvider) {
+  if (!isAndroid.value && zeroWda.value) return;
   // Server already moved to MJPEG/screenshot: keep that socket stream unless
   // WebRTC is on, in which case WebRTC owns the JPEG provider itself.
   if (webrtcEnabled.value) {
@@ -532,8 +677,18 @@ async function pickTransport() {
     else useJpeg("scrcpy");
     return;
   }
-  // Single-device iOS stage: HEVC (iOS 27+) / AVFoundation H.264 (macOS iOS <27) -> WebRTC -> MJPEG.
+  // Single-device iOS stage:
+  // In Zero-WDA mode, always use AVFoundation H.264 (works on iOS 15 & 27+ without WDA).
   const version = device.value?.ios_version || "";
+  if (!props.compact && zeroWda.value && avfoundationAvailable.value === true) {
+    const ok = await browserSupportsH264();
+    if (!props.connected || mode.value) return;
+    if (ok) {
+      mode.value = "hevc";
+      hevc.start();
+      return;
+    }
+  }
   if (!props.compact && hevcAvailable.value === true && iosSupportsHevc(version)) {
     const ok = await browserSupportsHevc();
     if (!props.connected || mode.value) return;
@@ -561,6 +716,7 @@ watch(
   () => props.connected,
   (isConnected) => {
     if (!isConnected) {
+      kbDirect.value = false;
       rec.stop();
       scrcpyRtc.stop();
       rtc.stop();
@@ -573,11 +729,12 @@ watch(
   },
   { immediate: true },
 );
-watch([hevcAvailable, avfoundationAvailable, webrtcEnabled], () => {
+watch([hevcAvailable, avfoundationAvailable, webrtcEnabled, zeroWda], () => {
   if (props.connected) pickTransport();
 });
 
 onUnmounted(() => {
+  offControlError?.();
   rec.dispose();
   hevc.stop();
   hevc.dispose();
@@ -590,6 +747,7 @@ onUnmounted(() => {
   unbindRepositionListeners();
   document.removeEventListener("fullscreenchange", onNativeFullscreenChange);
   window.removeEventListener("keydown", onFullscreenKey);
+  window.removeEventListener("keydown", onDirectKeyDown);
   window.removeEventListener("umh:fullscreen", onFullscreenCmd);
   window.removeEventListener("umh:record", onRecordCmd);
   if (document.fullscreenElement === cardEl.value) {
@@ -776,5 +934,69 @@ onUnmounted(() => {
 @keyframes xfer-pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.45; }
+}
+.card-kb-btn {
+  min-height: 22px; height: 22px; padding: 0 6px;
+  font-size: 0.64rem; font-weight: 700;
+  border-radius: 0; border: 1px solid var(--border);
+  background: var(--surface-2); color: var(--muted);
+}
+.card-kb-btn:hover { color: var(--text-strong); border-color: var(--primary); }
+.card-kb-btn.active {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 18%, transparent);
+  color: var(--primary-2);
+}
+.stage-input-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  background: var(--surface-2);
+  border-top: 1px solid var(--border);
+}
+.stage-inline-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  font-size: 0.74rem;
+  border-radius: 0;
+  border: 1px solid var(--border);
+  background: var(--inset);
+  color: var(--text-strong);
+}
+.stage-inline-input:focus {
+  outline: none;
+  border-color: var(--primary);
+}
+.stage-inline-btn,
+.stage-inline-key {
+  flex: 0 0 auto;
+  min-height: 26px;
+  height: 26px;
+  padding: 0 8px;
+  font-size: 0.72rem;
+  border-radius: 0;
+  border: 1px solid var(--border);
+  background: var(--panel-solid);
+  color: var(--text);
+}
+.stage-inline-key {
+  padding: 0 6px;
+}
+.stage-inline-btn:hover:not(:disabled),
+.stage-inline-key:hover:not(:disabled) {
+  border-color: var(--primary);
+  color: var(--text-strong);
+}
+.stage-inline-btn.primary {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 20%, transparent);
+  color: var(--primary-2);
+}
+.stage-inline-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 </style>

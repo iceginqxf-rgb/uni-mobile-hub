@@ -181,6 +181,9 @@ class AndroidController:
     def terminate_app(self, bundle_id: str) -> None:
         self.adb.terminate_app(self.udid, bundle_id)
 
+    def open_url(self, url: str) -> None:
+        self.adb.open_url(self.udid, url)
+
     def get_window_size(self) -> Tuple[int, int]:
         return self.adb.get_screen_size(self.udid)
 

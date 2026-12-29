@@ -239,6 +239,10 @@ class AndroidAdapter:
         self.adb.push_file(udid, local_path, dst_path)
         return {"dst_path": dst_path, "pushed": True}
 
+    def push_gallery_image(self, udid: str, local_path: str, filename: str) -> dict:
+        dst = self.adb.push_to_gallery(udid, local_path, filename)
+        return {"dst_path": dst, "pushed": True, "gallery_scanned": True}
+
     def log_popen(self, udid: str, level: str = "I", **_kwargs):
         return self.adb.logcat_popen(udid, level=level)
 

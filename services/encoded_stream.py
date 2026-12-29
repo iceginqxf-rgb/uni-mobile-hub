@@ -8,7 +8,9 @@ bytes are ``frame_access_unit`` output.
 from __future__ import annotations
 
 import base64
+import io
 import threading
+import time
 from contextlib import suppress
 from typing import Callable, Optional
 
@@ -33,6 +35,58 @@ class EncodedStreamSession:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._frames = 0
+        self._frame_lock = threading.Lock()
+        self._codec: str = ""
+        self._description: Optional[bytes] = None
+        self._gop: list[bytes] = []
+        self._latest_ts: float = 0.0
+        self._frame_size: tuple[int, int] = (0, 0)
+
+    @property
+    def frame_size(self) -> tuple[int, int]:
+        with self._frame_lock:
+            return self._frame_size
+
+    def _update_frame_size(self, w: int, h: int) -> None:
+        if w <= 0 or h <= 0:
+            return
+        with self._frame_lock:
+            self._frame_size = (int(w), int(h))
+        try:
+            from services.runtime_state import state
+
+            dev = state.get_device(self.udid)
+            if dev:
+                orient = "LANDSCAPE" if w > h else "PORTRAIT"
+                if dev.screen_width != w or dev.screen_height != h or dev.orientation != orient:
+                    dev.screen_width, dev.screen_height = int(w), int(h)
+                    dev.orientation = orient
+        except Exception:  # noqa: BLE001 — best-effort geometry sync
+            pass
+
+    def _probe_frame_size(self, codec: str, description: bytes, key_au: bytes) -> None:
+        try:
+            import av
+
+            codec_name = (
+                "hevc"
+                if any(k in (codec or "").lower() for k in ("hev", "hvc", "265"))
+                else "h264"
+            )
+            ctx = av.CodecContext.create(codec_name, "r")
+            ctx.extradata = description
+            frame = None
+            for f in ctx.decode(av.Packet(key_au)):
+                frame = f
+                break
+            if frame is None:
+                for f in ctx.decode(None):
+                    frame = f
+                    break
+            if frame is not None:
+                self._update_frame_size(frame.width, frame.height)
+        except Exception as exc:  # noqa: BLE001 — never disrupt video stream
+            _log.debug("frame size probe skipped for %s: %s", self.udid[:8], exc)
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -56,6 +110,7 @@ class EncodedStreamSession:
     def _run(self) -> None:
         misses = 0
         last_config: Optional[tuple[str, bytes]] = None
+        need_size_probe = False
         while not self._stop.is_set():
             packet = self.transport.read_packet()
             if self._stop.is_set():
@@ -96,8 +151,24 @@ class EncodedStreamSession:
                     self.udid,
                 )
                 last_config = (packet.codec_string, packet.description)
+                need_size_probe = True
             if last_config is None:
                 continue
+            if len(packet.data) > 5:
+                au = packet.data[5:]
+                with self._frame_lock:
+                    if packet.codec:
+                        self._codec = packet.codec
+                    if packet.description:
+                        self._description = packet.description
+                    if packet.keyframe:
+                        self._gop = [au]
+                    elif self._gop and len(self._gop) < 120:
+                        self._gop.append(au)
+                    self._latest_ts = time.monotonic()
+                if need_size_probe and packet.keyframe and packet.description:
+                    need_size_probe = False
+                    self._probe_frame_size(packet.codec, packet.description, au)
             self._frames += 1
             _emit_safe(
                 "stream:hevc",
@@ -124,6 +195,42 @@ class EncodedStreamSession:
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2)
+
+    def latest_jpeg(self, max_age: float = 5.0) -> Optional[bytes]:
+        """Decode the latest cached GOP frame to JPEG bytes (best-effort)."""
+        with self._frame_lock:
+            codec = self._codec
+            description = self._description
+            gop = list(self._gop)
+            ts = self._latest_ts
+        if not gop or not description or (time.monotonic() - ts) > max_age:
+            return None
+        try:
+            import av  # lazy import so non-video tests stay lightweight
+
+            codec_name = (
+                "hevc"
+                if any(k in codec.lower() for k in ("hev", "hvc", "265"))
+                else "h264"
+            )
+            ctx = av.CodecContext.create(codec_name, "r")
+            ctx.extradata = description
+            last_frame = None
+            for au in gop:
+                for frame in ctx.decode(av.Packet(au)):
+                    last_frame = frame
+            for frame in ctx.decode(None):
+                last_frame = frame
+            if last_frame is None:
+                return None
+            self._update_frame_size(last_frame.width, last_frame.height)
+            img = last_frame.to_image()
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85)
+            return buf.getvalue()
+        except Exception as exc:  # noqa: BLE001 — fallback best-effort
+            _log.debug("latest_jpeg decode failed for %s: %s", self.udid[:8], exc)
+            return None
 
     def status(self) -> dict:
         alive = self._thread is not None and self._thread.is_alive()

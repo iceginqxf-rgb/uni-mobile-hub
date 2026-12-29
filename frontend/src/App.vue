@@ -139,11 +139,13 @@
               @remove="removeFromSplit"
               @resize-ratio="setSplitRatio"
               @open-single="openDeviceTab"
+              @open-qr="onOpenQr"
             />
             <InspectorDock
               v-if="currentFocusedUdid"
               :udid="currentFocusedUdid"
               :open="inspectorOpen"
+              :requested-tab="inspectorTabReq"
               @close="toggleInspector"
             />
           </div>
@@ -269,6 +271,13 @@ const roleLabel = computed(() => t("roles." + (ROLE_KEY[auth.state.user?.role] |
 function onAddToSplit(udid) {
   activeNav.value = "devices";
   addToSplit(udid, devices.value);
+}
+const inspectorTabReq = ref(null);
+let _inspectorTabSeq = 0;
+function onOpenQr(udid) {
+  if (udid) setFocusedUdid(udid);
+  if (!inspectorOpen.value) toggleInspector();
+  inspectorTabReq.value = { tab: "qr", seq: ++_inspectorTabSeq };
 }
 function onSetLayout(mode) {
   activeNav.value = "devices";

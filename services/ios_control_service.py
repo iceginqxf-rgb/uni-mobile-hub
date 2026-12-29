@@ -6,6 +6,13 @@ import math
 import time
 from typing import Dict, Tuple
 
+from ios.esp32_hid import (
+    esp32_hid_registry,
+    is_pure_ascii_hid,
+    set_host_clipboard,
+    text_to_pinyin_keystrokes,
+    transform_hid_xy,
+)
 from services import get_adapter
 from services.runtime_state import state
 from services.request_validators import as_number, map_display_to_device, require
@@ -19,15 +26,31 @@ _log = get_logger(__name__)
 
 class IOSControlService:
     _touch_starts: Dict[str, Tuple[float, float, float]] = {}
+    _last_geom_refresh: Dict[str, float] = {}
 
-    @staticmethod
-    def _device_size(udid: str, controller) -> Tuple[int, int]:
+    @classmethod
+    def _device_size(cls, udid: str, controller, *, refresh: bool = False) -> Tuple[int, int]:
         dev = state.get_device(udid)
-        if dev and dev.screen_width and dev.screen_height:
-            return dev.screen_width, dev.screen_height
+        if (
+            not refresh
+            and dev
+            and dev.screen_width
+            and dev.screen_height
+            and dev.screen_width != dev.screen_height
+        ):
+            return int(dev.screen_width), int(dev.screen_height)
         w, h = controller.get_window_size()
+        w, h = int(w or 0), int(h or 0)
         if dev and w and h:
+            changed = dev.screen_width != w or dev.screen_height != h
             dev.screen_width, dev.screen_height = w, h
+            if changed:
+                try:
+                    from services.event_bus import emit
+
+                    emit("devices:changed", {"reason": "resized", "udid": udid})
+                except Exception:
+                    pass
         if not w or not h:
             raise AppError(
                 ErrorCode.COORDINATE_MAPPING_FAILED,
@@ -51,11 +74,31 @@ class IOSControlService:
         y = as_number(body[yk], yk)
         dw, dh = body.get("display_width"), body.get("display_height")
         if dw and dh:
+            dw_f = as_number(dw, "display_width")
+            dh_f = as_number(dh, "display_height")
+            ref_w, ref_h = dw_f, dh_f
+            has_video = False
+            vw, vh = body.get("video_width"), body.get("video_height")
+            if vw and vh:
+                vw_f = as_number(vw, "video_width")
+                vh_f = as_number(vh, "video_height")
+                if vw_f > 0 and vh_f > 0:
+                    ref_w, ref_h = vw_f, vh_f
+                    has_video = True
             dev_w, dev_h = self._device_size(udid, controller)
+            if ref_w != ref_h and (ref_w > ref_h) != (dev_w > dev_h):
+                now = time.monotonic()
+                last = self._last_geom_refresh.get(udid, 0.0)
+                if has_video or (now - last >= 2.0):
+                    self._last_geom_refresh[udid] = now
+                    try:
+                        dev_w, dev_h = self._device_size(udid, controller, refresh=True)
+                    except AppError:
+                        pass
             dev = state.get_device(udid)
             orient = (dev.orientation if dev else "PORTRAIT") or "PORTRAIT"
             return map_display_to_device(
-                x, y, as_number(dw, "display_width"), as_number(dh, "display_height"),
+                x, y, dw_f, dh_f,
                 dev_w, dev_h, orient,
             )
         return int(round(x)), int(round(y))
@@ -68,9 +111,141 @@ class IOSControlService:
         except Exception:
             return 0.5, 0.5
 
+    @staticmethod
+    def _try_hid(udid: str, fn) -> Tuple[bool, object]:
+        """Try executing ``fn(client)`` over ESP32-S3 BLE HID.
+
+        Returns ``(True, result)`` when handled by HID, or ``(False, None)``
+        when unconfigured / WDA mode / auto-mode fallback after error.
+        """
+        if not esp32_hid_registry.should_use_hid(udid):
+            return False, None
+        client = esp32_hid_registry.get_client(udid)
+        if client is None:
+            return False, None
+        try:
+            return True, fn(client)
+        except AppError as exc:
+            esp32_hid_registry.invalidate(udid)
+            if esp32_hid_registry.get_mode(udid) == "hid":
+                raise
+            _log.warning("ESP32-HID failed for %s (%s); falling back to WDA", udid[:8], exc.message)
+            return False, None
+
+    @staticmethod
+    def _guard_zero_wda_fallback(udid: str) -> None:
+        dev = state.get_device(udid)
+        has_wda = bool(dev and getattr(dev, "local_wda_port", None))
+        if (
+            not has_wda
+            and esp32_hid_registry.is_configured(udid)
+            and esp32_hid_registry.get_mode(udid) != "wda"
+        ):
+            st = esp32_hid_registry.status(udid, refresh=False)
+            if not st.get("online"):
+                raise AppError(
+                    ErrorCode.INTERNAL_ERROR,
+                    "ESP32-HID 硬件板离线，请检查供电与 Wi-Fi 连接",
+                    {"hid": st},
+                )
+            if not st.get("ble_connected"):
+                name = st.get("ble_name") or "ESP32-HID"
+                raise AppError(
+                    ErrorCode.INTERNAL_ERROR,
+                    f"ESP32-HID 蓝牙未连接，请在手机「设置 → 蓝牙」中连接 {name}",
+                    {"hid": st},
+                )
+            raise AppError(
+                ErrorCode.INTERNAL_ERROR,
+                "ESP32-HID 控制失败，请重试",
+                {"hid": st},
+            )
+
+    def _resolve_normalized_point(self, udid: str, body: dict, xk: str, yk: str) -> Tuple[float, float]:
+        """Resolve normalized (0..1, 0..1) coords without calling WDA."""
+        nkx = "n" + xk
+        nky = "n" + yk
+        if body.get(nkx) is not None and body.get(nky) is not None:
+            return (
+                max(0.0, min(1.0, as_number(body[nkx], nkx))),
+                max(0.0, min(1.0, as_number(body[nky], nky))),
+            )
+        x = as_number(body[xk], xk)
+        y = as_number(body[yk], yk)
+        dw, dh = body.get("display_width"), body.get("display_height")
+        if dw and dh:
+            dw_f = as_number(dw, "display_width")
+            dh_f = as_number(dh, "display_height")
+            ref_w, ref_h = 0.0, 0.0
+            vw, vh = body.get("video_width"), body.get("video_height")
+            if vw and vh:
+                vw_f = as_number(vw, "video_width")
+                vh_f = as_number(vh, "video_height")
+                if vw_f > 0 and vh_f > 0:
+                    ref_w, ref_h = vw_f, vh_f
+            if not (ref_w > 0 and ref_h > 0):
+                dev = state.get_device(udid)
+                sw = float(getattr(dev, "screen_width", 0) or 0) if dev else 0.0
+                sh = float(getattr(dev, "screen_height", 0) or 0) if dev else 0.0
+                if sw > 0 and sh > 0 and sw != sh:
+                    ref_w, ref_h = sw, sh
+            if not (ref_w > 0 and ref_h > 0):
+                ref_w, ref_h = dw_f, dh_f
+            if min(dw_f, dh_f, ref_w, ref_h) > 0:
+                scale = min(dw_f / ref_w, dh_f / ref_h)
+                content_w = ref_w * scale
+                content_h = ref_h * scale
+                offset_x = (dw_f - content_w) / 2.0
+                offset_y = (dh_f - content_h) / 2.0
+                rel_x = max(0.0, min(content_w, x - offset_x))
+                rel_y = max(0.0, min(content_h, y - offset_y))
+                return (
+                    max(0.0, min(1.0, rel_x / content_w)),
+                    max(0.0, min(1.0, rel_y / content_h)),
+                )
+        dev = state.get_device(udid)
+        sw = float(getattr(dev, "screen_width", 0) or 0) if dev else 0.0
+        sh = float(getattr(dev, "screen_height", 0) or 0) if dev else 0.0
+        if sw > 0 and sh > 0:
+            return (max(0.0, min(1.0, x / sw)), max(0.0, min(1.0, y / sh)))
+        return (0.5, 0.5)
+
+    @staticmethod
+    def _effective_hid_orientation(udid: str, body: dict) -> str:
+        cfg_orient = esp32_hid_registry.get_orientation(udid)
+        if cfg_orient != "auto":
+            return cfg_orient
+        vw, vh = body.get("video_width"), body.get("video_height")
+        if vw and vh:
+            try:
+                vw_f, vh_f = float(vw), float(vh)
+                if vw_f > 0 and vh_f > 0:
+                    return "landscape_right" if vw_f > vh_f else "portrait"
+            except (TypeError, ValueError):
+                pass
+        session = state.streams.get(udid)
+        fs = getattr(session, "frame_size", (0, 0)) if session else (0, 0)
+        if fs and fs[0] > 0 and fs[1] > 0:
+            return "landscape_right" if fs[0] > fs[1] else "portrait"
+        dev = state.get_device(udid)
+        sw = int(getattr(dev, "screen_width", None) or 0) if dev else 0
+        sh = int(getattr(dev, "screen_height", None) or 0) if dev else 0
+        if sw > 0 and sh > 0:
+            return "landscape_right" if sw > sh else "portrait"
+        return "portrait"
+
     def tap(self, udid: str, body: dict, *, skip_sync: bool = False) -> dict:
         if body.get("nx") is None or body.get("ny") is None:
             require(body, "x", "y")
+        nx, ny = self._resolve_normalized_point(udid, body, "x", "y")
+        orient = self._effective_hid_orientation(udid, body)
+        hx, hy = transform_hid_xy(nx, ny, orient)
+        handled, _ = self._try_hid(udid, lambda c: c.tap(hx, hy))
+        if handled:
+            if not skip_sync and sync_service.get_slaves(udid):
+                sync_service.fanout(udid, "tap", {"nx": nx, "ny": ny})
+            return {"nx": round(nx, 4), "ny": round(ny, 4), "via": "hid"}
+        self._guard_zero_wda_fallback(udid)
         controller = get_adapter().controller(udid)
         x, y = self._resolve_point(udid, controller, body, "x", "y")
         controller.tap(x, y)
@@ -82,11 +257,35 @@ class IOSControlService:
     def swipe(self, udid: str, body: dict, *, skip_sync: bool = False) -> dict:
         if any(body.get(k) is None for k in ("nx1", "ny1", "nx2", "ny2")):
             require(body, "x1", "y1", "x2", "y2")
+        duration = float(body.get("duration", 0.3) or 0.3)
+        hold_end = float(body.get("hold_end", 0) or 0)
+        nx1, ny1 = self._resolve_normalized_point(udid, body, "x1", "y1")
+        nx2, ny2 = self._resolve_normalized_point(udid, body, "x2", "y2")
+        orient = self._effective_hid_orientation(udid, body)
+        hx1, hy1 = transform_hid_xy(nx1, ny1, orient)
+        hx2, hy2 = transform_hid_xy(nx2, ny2, orient)
+        handled, _ = self._try_hid(
+            udid,
+            lambda c: c.swipe(
+                hx1, hy1, hx2, hy2,
+                duration_ms=int(round(duration * 1000)),
+                hold_end_ms=int(round(hold_end * 1000)) if hold_end > 0 else 0,
+            ),
+        )
+        if handled:
+            if not skip_sync and sync_service.get_slaves(udid):
+                sync_service.fanout(udid, "swipe", {
+                    "nx1": nx1, "ny1": ny1, "nx2": nx2, "ny2": ny2, "duration": duration,
+                })
+            return {
+                "nx1": round(nx1, 4), "ny1": round(ny1, 4),
+                "nx2": round(nx2, 4), "ny2": round(ny2, 4),
+                "duration": duration, "via": "hid",
+            }
+        self._guard_zero_wda_fallback(udid)
         controller = get_adapter().controller(udid)
         x1, y1 = self._resolve_point(udid, controller, body, "x1", "y1")
         x2, y2 = self._resolve_point(udid, controller, body, "x2", "y2")
-        duration = float(body.get("duration", 0.3) or 0.3)
-        hold_end = float(body.get("hold_end", 0) or 0)
         if hold_end > 0:
             try:
                 controller.swipe(x1, y1, x2, y2, duration, hold_end=hold_end)
@@ -105,6 +304,15 @@ class IOSControlService:
     def double_tap(self, udid: str, body: dict, *, skip_sync: bool = False) -> dict:
         if body.get("nx") is None or body.get("ny") is None:
             require(body, "x", "y")
+        nx, ny = self._resolve_normalized_point(udid, body, "x", "y")
+        orient = self._effective_hid_orientation(udid, body)
+        hx, hy = transform_hid_xy(nx, ny, orient)
+        handled, _ = self._try_hid(udid, lambda c: c.double_tap(hx, hy))
+        if handled:
+            if not skip_sync and sync_service.get_slaves(udid):
+                sync_service.fanout(udid, "double_tap", {"nx": nx, "ny": ny})
+            return {"nx": round(nx, 4), "ny": round(ny, 4), "via": "hid"}
+        self._guard_zero_wda_fallback(udid)
         controller = get_adapter().controller(udid)
         x, y = self._resolve_point(udid, controller, body, "x", "y")
         controller.double_tap(x, y)
@@ -160,6 +368,21 @@ class IOSControlService:
             require(body, "x", "y")
         action = int(body.get("action", 0))
 
+        if esp32_hid_registry.should_use_hid(udid):
+            nx, ny = self._resolve_normalized_point(udid, body, "x", "y")
+            orient = self._effective_hid_orientation(udid, body)
+            hx, hy = transform_hid_xy(nx, ny, orient)
+            handled, _ = self._try_hid(udid, lambda c: c.touch(hx, hy, action))
+            if handled:
+                state.touch(udid)
+                self._fanout_touch(udid, nx, ny, action, skip_sync=skip_sync)
+                return {
+                    "nx": round(nx, 4),
+                    "ny": round(ny, 4),
+                    "action": action,
+                    "via": "esp32_hid",
+                }
+
         session = state.streams.get(udid)
         transport = getattr(session, "transport", None) if session else None
         supports_fn = getattr(transport, "supports_hid_touch", None)
@@ -177,6 +400,7 @@ class IOSControlService:
                         "via": "hid",
                     }
 
+        self._guard_zero_wda_fallback(udid)
         controller = get_adapter().controller(udid)
         x, y = self._resolve_point(udid, controller, body, "x", "y")
         if hasattr(controller, "touch"):
@@ -191,12 +415,25 @@ class IOSControlService:
     def scroll(self, udid: str, body: dict) -> dict:
         if body.get("nx") is None or body.get("ny") is None:
             require(body, "x", "y")
-        controller = get_adapter().controller(udid)
-        x, y = self._resolve_point(udid, controller, body, "x", "y")
         h_raw = float(body.get("h", body.get("h_delta", 0)) or 0)
         v_raw = float(body.get("v", body.get("v_delta", 0)) or 0)
         h_delta = h_raw * 300.0 if 0 < abs(h_raw) <= 10 else h_raw
         v_delta = v_raw * 300.0 if 0 < abs(v_raw) <= 10 else v_raw
+        if esp32_hid_registry.should_use_hid(udid):
+            nx, ny = self._resolve_normalized_point(udid, body, "x", "y")
+            orient = self._effective_hid_orientation(udid, body)
+            hx, hy = transform_hid_xy(nx, ny, orient)
+
+            def _do_scroll(c):
+                c.move(hx, hy, buttons=0)
+                return c.scroll(v_delta, h_delta)
+
+            handled, _ = self._try_hid(udid, _do_scroll)
+            if handled:
+                return {"nx": round(nx, 4), "ny": round(ny, 4), "h": h_delta, "v": v_delta, "via": "hid"}
+        self._guard_zero_wda_fallback(udid)
+        controller = get_adapter().controller(udid)
+        x, y = self._resolve_point(udid, controller, body, "x", "y")
         if hasattr(controller, "scroll"):
             controller.scroll(x, y, h_delta, v_delta)
         return {"x": x, "y": y, "h": h_delta, "v": v_delta}
@@ -204,9 +441,20 @@ class IOSControlService:
     def long_press(self, udid: str, body: dict, *, skip_sync: bool = False) -> dict:
         if body.get("nx") is None or body.get("ny") is None:
             require(body, "x", "y")
+        duration = float(body.get("duration", 0.8) or 0.8)
+        nx, ny = self._resolve_normalized_point(udid, body, "x", "y")
+        orient = self._effective_hid_orientation(udid, body)
+        hx, hy = transform_hid_xy(nx, ny, orient)
+        handled, _ = self._try_hid(
+            udid, lambda c: c.long_press(hx, hy, duration_ms=int(round(duration * 1000)))
+        )
+        if handled:
+            if not skip_sync and sync_service.get_slaves(udid):
+                sync_service.fanout(udid, "long_press", {"nx": nx, "ny": ny, "duration": duration})
+            return {"nx": round(nx, 4), "ny": round(ny, 4), "duration": duration, "via": "hid"}
+        self._guard_zero_wda_fallback(udid)
         controller = get_adapter().controller(udid)
         x, y = self._resolve_point(udid, controller, body, "x", "y")
-        duration = float(body.get("duration", 0.8) or 0.8)
         controller.long_press(x, y, duration)
         if not skip_sync and sync_service.get_slaves(udid):
             nx, ny = self._normalized_xy(udid, controller, x, y)
@@ -235,10 +483,67 @@ class IOSControlService:
             raise AppError(ErrorCode.BAD_REQUEST, f"unknown alert action '{action}' (accept/dismiss)")
         return {"action": action}
 
-    @staticmethod
-    def input_text(udid: str, body: dict, *, skip_sync: bool = False) -> dict:
+    @classmethod
+    def _paste_via_hid(
+        cls,
+        udid: str,
+        text: str,
+        *,
+        skip_sync: bool = False,
+        paste_delay: float = 0.6,
+    ) -> Optional[dict]:
+        """Put text on pasteboard (WDA when available, else macOS Universal Clipboard) and send Cmd+V."""
+        dev = state.get_device(udid)
+        has_wda = bool(dev and getattr(dev, "local_wda_port", None))
+        paste_via = ""
+        if has_wda:
+            try:
+                get_adapter().controller(udid).set_pasteboard(text)
+                paste_via = "hid_wda_paste"
+            except Exception as exc:
+                _log.info("WDA pasteboard unavailable for %s (%s); trying host clipboard", udid[:8], exc)
+        if not paste_via and set_host_clipboard(text):
+            time.sleep(max(0.1, min(3.0, float(paste_delay))))
+            paste_via = "hid_host_paste"
+        if not paste_via:
+            return None
+        handled, _ = cls._try_hid(udid, lambda c: c.key("paste"))
+        if handled:
+            if not skip_sync and sync_service.get_slaves(udid):
+                sync_service.fanout(udid, "input_text", {"text": text})
+            return {"length": len(text), "via": paste_via}
+        return None
+
+    @classmethod
+    def input_text(cls, udid: str, body: dict, *, skip_sync: bool = False) -> dict:
         require(body, "text")
         text = str(body["text"])
+        method = str(body.get("method") or "keystroke").strip().lower()
+        paste_delay = float(body.get("paste_delay") if body.get("paste_delay") is not None else 0.6)
+        if esp32_hid_registry.should_use_hid(udid):
+            if method == "paste":
+                res = cls._paste_via_hid(udid, text, skip_sync=skip_sync, paste_delay=paste_delay)
+                if res is not None:
+                    return res
+            else:
+                if is_pure_ascii_hid(text):
+                    handled, _ = cls._try_hid(udid, lambda c: c.input_text(text))
+                    if handled:
+                        if not skip_sync and sync_service.get_slaves(udid):
+                            sync_service.fanout(udid, "input_text", {"text": text})
+                        return {"length": len(text), "via": "hid"}
+                else:
+                    pinyin = text_to_pinyin_keystrokes(text)
+                    if pinyin:
+                        handled, _ = cls._try_hid(udid, lambda c: c.input_text(pinyin))
+                        if handled:
+                            if not skip_sync and sync_service.get_slaves(udid):
+                                sync_service.fanout(udid, "input_text", {"text": text})
+                            return {"length": len(text), "via": "hid_pinyin", "pinyin": pinyin}
+                    res = cls._paste_via_hid(udid, text, skip_sync=skip_sync)
+                    if res is not None:
+                        return res
+        cls._guard_zero_wda_fallback(udid)
         controller = get_adapter().controller(udid)
         controller.input_text(text)
         if not skip_sync and sync_service.get_slaves(udid):
@@ -250,11 +555,26 @@ class IOSControlService:
     _KEYS = {"backspace": "\b", "delete": "\b", "enter": "\n", "return": "\n",
              "tab": "\t", "space": " "}
     _NAV_KEYS = {"back", "home", "recent", "appswitch"}
+    _HID_KEYS = {
+        "backspace", "delete", "enter", "return", "tab", "space",
+        "escape", "esc", "up", "down", "left", "right",
+        "switch_lang", "globe", "capslock", "spotlight",
+        "new", "paste", "copy", "cut", "selectall", "undo",
+        "menu", "wake", "home", "recent", "appswitch", "lock",
+    }
 
     @classmethod
     def key(cls, udid: str, name: str, *, skip_sync: bool = False) -> dict:
         name = (name or "").strip().lower()
+        if name in cls._HID_KEYS and esp32_hid_registry.should_use_hid(udid):
+            hid_name = "menu" if name == "home" else name
+            handled, _ = cls._try_hid(udid, lambda c: c.key(hid_name))
+            if handled:
+                if not skip_sync and sync_service.get_slaves(udid):
+                    sync_service.fanout(udid, "key", {"name": name})
+                return {"key": name, "via": "hid"}
         if name in cls._NAV_KEYS:
+            cls._guard_zero_wda_fallback(udid)
             get_adapter().controller(udid).press_button(name)
             if not skip_sync and sync_service.get_slaves(udid):
                 sync_service.fanout(udid, "key", {"name": name})
@@ -263,6 +583,7 @@ class IOSControlService:
         if ch is None:
             raise AppError(ErrorCode.BAD_REQUEST,
                            f"unknown key '{name}' (backspace/enter/tab/space/back/home/recent)")
+        cls._guard_zero_wda_fallback(udid)
         get_adapter().controller(udid).input_text(ch)
         if not skip_sync and sync_service.get_slaves(udid):
             sync_service.fanout(udid, "key", {"name": name})
@@ -271,10 +592,37 @@ class IOSControlService:
     # Hardware buttons. Keys are the public (UI) names; values map to WDA or AndroidController.
     _PRESS = {"volumeup": "volumeUp", "volumedown": "volumeDown", "snapshot": "snapshot"}
     _DIRECT_BUTTONS = {"back", "recent", "appswitch", "power", "wake", "sleep", "rotate", "menu"}
+    _HID_BUTTON_MAP = {
+        "home": "menu",
+        "lock": "lock",
+        "power": "power",
+        "sleep": "power",
+        "volumeup": "volumeup",
+        "volumedown": "volumedown",
+        "recent": "appswitch",
+        "appswitch": "appswitch",
+        "menu": "menu",
+        "switch_lang": "switch_lang",
+    }
 
     @classmethod
     def button(cls, udid: str, name: str, *, skip_sync: bool = False) -> dict:
         name = (name or "").strip().lower()
+        if esp32_hid_registry.should_use_hid(udid):
+            if name in ("wake", "unlock"):
+                handled, _ = cls._try_hid(udid, lambda c: c.wake_and_unlock())
+                if handled:
+                    if not skip_sync and sync_service.get_slaves(udid):
+                        sync_service.fanout(udid, "button", {"name": name})
+                    return {"button": name, "via": "hid"}
+            hid_key = cls._HID_BUTTON_MAP.get(name)
+            if hid_key is not None:
+                handled, _ = cls._try_hid(udid, lambda c: c.key(hid_key))
+                if handled:
+                    if not skip_sync and sync_service.get_slaves(udid):
+                        sync_service.fanout(udid, "button", {"name": name})
+                    return {"button": name, "via": "hid"}
+        cls._guard_zero_wda_fallback(udid)
         controller = get_adapter().controller(udid)
         if name == "home":
             controller.home()
@@ -296,6 +644,130 @@ class IOSControlService:
         if not skip_sync and sync_service.get_slaves(udid):
             sync_service.fanout(udid, "button", {"name": name})
         return {"button": name}
+
+    @staticmethod
+    def hid_status(udid: str, *, refresh: bool = False) -> dict:
+        return esp32_hid_registry.status(udid, refresh=refresh)
+
+    @staticmethod
+    def set_hid_mode(udid: str, mode: str) -> dict:
+        return esp32_hid_registry.set_mode(udid, mode)
+
+    @staticmethod
+    def set_hid_orientation(udid: str, orientation: str) -> dict:
+        return esp32_hid_registry.set_orientation(udid, orientation)
+
+    @classmethod
+    def hid_heal(cls, udid: str, *, full: bool = True, refresh_zoom: bool = True) -> dict:
+        """Hands-free ESP32-HID self-heal: release stuck inputs, refresh Zoom gate, reconnect BLE."""
+        client = esp32_hid_registry.get_client(udid)
+        if client is None:
+            raise AppError(
+                ErrorCode.BAD_REQUEST,
+                f"Device {udid} has no ESP32-HID board configured",
+            )
+        steps: list[dict] = []
+
+        # Step A: release any stuck touch / keyboard / consumer report
+        try:
+            client.release_all()
+            steps.append({"step": "release_all", "ok": True})
+        except AppError as exc:
+            steps.append({"step": "release_all", "ok": False, "detail": exc.message})
+
+        # Step B: refresh iOS Zoom (1x) digitizer gate & keep AssistiveTouch off
+        if refresh_zoom:
+            try:
+                adapter = get_adapter(udid)
+                if hasattr(adapter, "accessibility"):
+                    try:
+                        adapter.accessibility(udid, "assistivetouch", "disable")
+                    except Exception:  # noqa: BLE001 — best-effort
+                        pass
+                    adapter.accessibility(udid, "zoom", "disable")
+                    time.sleep(0.45)
+                    adapter.accessibility(udid, "zoom", "enable")
+                    steps.append({"step": "zoom_refresh", "ok": True})
+                else:
+                    steps.append({"step": "zoom_refresh", "ok": False, "detail": "unsupported_adapter"})
+            except Exception as exc:  # noqa: BLE001 — continue to BLE reconnect
+                steps.append({"step": "zoom_refresh", "ok": False, "detail": str(exc)})
+
+        def _poll_ready(max_wait: float = 7.0) -> dict:
+            deadline = time.monotonic() + max_wait
+            last_st: dict = {}
+            while time.monotonic() < deadline:
+                time.sleep(0.5)
+                esp32_hid_registry.invalidate(udid)
+                last_st = esp32_hid_registry.status(udid, refresh=True)
+                if last_st.get("online") and last_st.get("ble_connected") and last_st.get("ble_encrypted"):
+                    return last_st
+            return last_st
+
+        # Step C: graceful BLE reconnect (escalate to bond-preserving reboot if needed)
+        cur_st = esp32_hid_registry.status(udid, refresh=True)
+        if full or not cur_st.get("ble_connected"):
+            reconnected = False
+            try:
+                client.ble_reconnect(delay_ms=1200)
+                st_after = _poll_ready(7.0)
+                reconnected = bool(st_after.get("online") and st_after.get("ble_connected"))
+                steps.append({"step": "ble_reconnect", "ok": reconnected})
+            except AppError as exc:
+                steps.append({"step": "ble_reconnect", "ok": False, "detail": exc.message})
+
+            if not reconnected:
+                try:
+                    try:
+                        client.reboot()
+                    except AppError:
+                        # Fallback for 2.0-touch-ota boards without /reboot
+                        ble_name = str(cur_st.get("ble_name") or "").strip()
+                        if not ble_name:
+                            raise
+                        client._request(
+                            "POST",
+                            "/rename",
+                            {"ble_name": ble_name, "clear_bonds": False},
+                        )
+                    st_rb = _poll_ready(8.0)
+                    steps.append({
+                        "step": "reboot_fallback",
+                        "ok": bool(st_rb.get("online") and st_rb.get("ble_connected")),
+                    })
+                except AppError as exc:
+                    steps.append({"step": "reboot_fallback", "ok": False, "detail": exc.message})
+
+        esp32_hid_registry.invalidate(udid)
+        final_st = esp32_hid_registry.status(udid, refresh=True)
+        return {
+            "ok": bool(final_st.get("online") and final_st.get("ble_connected")),
+            "steps": steps,
+            "hid": final_st,
+        }
+
+    @staticmethod
+    def hid_unlock(udid: str, passcode: str = "") -> dict:
+        client = esp32_hid_registry.get_client(udid)
+        if client is None:
+            raise AppError(
+                ErrorCode.BAD_REQUEST,
+                f"Device {udid} has no ESP32-HID board configured",
+            )
+        res = client.wake_and_unlock(passcode)
+        return res
+
+    @staticmethod
+    def hid_combo(udid: str, modifiers: list, key: str, hold_ms: int = 40) -> dict:
+        client = esp32_hid_registry.get_client(udid)
+        if client is None:
+            raise AppError(
+                ErrorCode.BAD_REQUEST,
+                f"Device {udid} has no ESP32-HID board configured",
+            )
+        if not (key or "").strip():
+            raise AppError(ErrorCode.BAD_REQUEST, "Missing required field: key")
+        return client.combo(list(modifiers or []), str(key), hold_ms=int(hold_ms or 40))
 
     @staticmethod
     def _refresh_geometry(udid: str, controller) -> None:
@@ -324,6 +796,10 @@ class IOSControlService:
 
     @staticmethod
     def set_clipboard(udid: str, text: str) -> dict:
+        dev = state.get_device(udid)
+        if (not dev or not getattr(dev, "local_wda_port", None)) and esp32_hid_registry.is_configured(udid):
+            if set_host_clipboard(text):
+                return {"length": len(text), "via": "host_clipboard"}
         get_adapter().controller(udid).set_pasteboard(text)
         return {"length": len(text)}
 
@@ -335,15 +811,70 @@ class IOSControlService:
         return {"text": text, "available": bool(text)}
 
     @staticmethod
-    def screenshot(udid: str, as_base64: bool = True) -> dict:
+    def _stream_latest_jpeg(udid: str, max_age: float = 5.0):
+        session = state.streams.get(udid)
+        if session is None:
+            return None
+        getter = getattr(session, "latest_jpeg", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter(max_age=max_age)
+        except Exception:  # noqa: BLE001 — best-effort fallback
+            return None
+
+    @classmethod
+    def screenshot(cls, udid: str, as_base64: bool = True, *, prefer_stream: bool = False) -> dict:
         from utils.image_utils import to_jpeg
 
-        controller = get_adapter().controller(udid)
-        png = controller.screenshot()
-        jpeg = to_jpeg(png)
-        if as_base64:
-            return {"image": to_data_url(jpeg), "mime": "image/jpeg"}
-        return {"bytes": jpeg}
+        def _pack(jpeg: bytes, source: str) -> dict:
+            if as_base64:
+                return {"image": to_data_url(jpeg), "mime": "image/jpeg", "source": source}
+            return {"bytes": jpeg, "source": source}
+
+        dev = state.get_device(udid)
+        zero_wda = bool(
+            (not dev or not getattr(dev, "local_wda_port", None))
+            and esp32_hid_registry.is_configured(udid)
+        )
+        eff_prefer_stream = prefer_stream or zero_wda
+
+        tried_stream = False
+        if eff_prefer_stream:
+            tried_stream = True
+            jpeg = cls._stream_latest_jpeg(udid)
+            if jpeg:
+                return _pack(jpeg, "stream")
+            if zero_wda and udid not in state.streams:
+                # Lazily bring up AVFoundation stream so Zero-WDA agents get a live frame.
+                try:
+                    from services.ios_stream_service import IOSStreamService
+
+                    IOSStreamService(get_adapter().config).start_stream(udid, provider="avfoundation")
+                    deadline = time.monotonic() + 3.5
+                    while time.monotonic() < deadline:
+                        jpeg = cls._stream_latest_jpeg(udid)
+                        if jpeg:
+                            return _pack(jpeg, "stream")
+                        time.sleep(0.15)
+                except Exception as exc:  # noqa: BLE001 — fall through cleanly
+                    _log.info("Zero-WDA auto-stream for %s failed: %s", udid[:8], exc)
+            if zero_wda:
+                raise AppError(
+                    ErrorCode.SCREEN_PROVIDER_FAILED,
+                    "Zero-WDA live stream frame not ready yet",
+                )
+
+        try:
+            controller = get_adapter().controller(udid)
+            png = controller.screenshot()
+            return _pack(to_jpeg(png), "wda")
+        except Exception:
+            if not tried_stream:
+                jpeg = cls._stream_latest_jpeg(udid)
+                if jpeg:
+                    return _pack(jpeg, "stream")
+            raise
 
     @staticmethod
     def launch_app(udid: str, bundle_id: str) -> dict:

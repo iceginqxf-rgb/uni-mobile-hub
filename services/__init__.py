@@ -18,8 +18,10 @@ def init_platform(config: dict):
 
     registry = AdapterRegistry(config)
     if str(config.get("IOS_ENABLED", "1")) == "1":
+        from ios.esp32_hid import esp32_hid_registry
         from ios.ios_adapter import IOSAdapter  # lazy
 
+        esp32_hid_registry.configure(config)
         registry.register(IOSAdapter(config), "ios")
     if str(config.get("ANDROID_ENABLED", "0")) == "1":
         from android.android_adapter import AndroidAdapter  # lazy

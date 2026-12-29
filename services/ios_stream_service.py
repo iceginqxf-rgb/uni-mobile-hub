@@ -46,6 +46,13 @@ class IOSStreamService:
         except ImportError:
             return False
 
+    def _is_zero_wda(self, udid: str) -> bool:
+        if str(self.config.get("IOS_ZERO_WDA", "0")) != "1":
+            return False
+        from ios.esp32_hid import esp32_hid_registry
+
+        return esp32_hid_registry.is_configured(udid)
+
     def choose_provider(self, udid: str, provider: Optional[str]) -> str:
         dev = state.get_device(udid)
         if dev and getattr(dev, "platform", "ios") != "ios":
@@ -56,6 +63,7 @@ class IOSStreamService:
             version,
             default=str(self.config.get("IOS_SCREEN_PROVIDER", "mjpeg")),
             avfoundation_enabled=self._avfoundation_enabled(),
+            zero_wda=self._is_zero_wda(udid),
         )
 
     @staticmethod
@@ -75,12 +83,12 @@ class IOSStreamService:
         _recovery: bool = False,
     ) -> dict:
         adapter = get_adapter()
-        # WDA is a flaky XCTest process — it can die between connect and now
-        # (device switch, idle, crash) while the device still reports
-        # connected=True. Probe it and re-establish if it's not answering, so
-        # switching back to a device / restarting a stream "just works" instead
-        # of failing with WDA-not-reachable.
-        if not adapter.check_wda(udid):
+        zero_wda = self._is_zero_wda(udid)
+        if zero_wda:
+            dev = state.get_device(udid)
+            if not dev or not dev.connected:
+                adapter.connect(udid)
+        elif not adapter.check_wda(udid):
             _log.info("stream %s: WDA not answering — re-establishing before stream", udid)
             try:
                 adapter.connect(udid)
@@ -119,6 +127,8 @@ class IOSStreamService:
             # screenshot path can't work either — re-raise so the client gets
             # a clean WDA_NOT_RUNNING instead of a httpx InvalidURL crash.
             non_recoverable = {ErrorCode.WDA_NOT_RUNNING, ErrorCode.DEVICE_DISCONNECTED}
+            if zero_wda:
+                raise
             if provider_name in ("hevc", "avfoundation") and exc.code not in non_recoverable:
                 # Native HEVC/AVFoundation is optional. Control stays on WDA;
                 # picture falls back to the existing MJPEG provider in this same start.
@@ -138,7 +148,7 @@ class IOSStreamService:
         if dev:
             dev.streaming = True
             dev.screen_provider = session.provider_name
-        if provider_name == "avfoundation" and hasattr(adapter, "reconnect_wda_after_usb_switch"):
+        if not zero_wda and provider_name == "avfoundation" and hasattr(adapter, "reconnect_wda_after_usb_switch"):
             try:
                 adapter.reconnect_wda_after_usb_switch(udid)
             except AppError as exc:
@@ -178,15 +188,16 @@ class IOSStreamService:
                 kind = params.get("provider") or ""
         time.sleep(1.0)  # let the failed provider/socket fully tear down
         dev = state.get_device(udid)
-        if not dev or not dev.connected or (getattr(dev, "platform", "ios") == "ios" and not dev.local_wda_port):
+        zero_wda = self._is_zero_wda(udid)
+        if not dev or not dev.connected or (not zero_wda and getattr(dev, "platform", "ios") == "ios" and not dev.local_wda_port):
             _log.info("stream %s: device gone, skipping recovery", udid)
             return
         if udid in self._no_recover:
             return
         try:
-            # Native encoded transports die first into MJPEG (still a live picture).
-            # Only a dead MJPEG session drops down to screenshot polling.
-            nxt = "mjpeg" if kind in ("hevc", "avfoundation") else "screenshot"
+            # Zero-WDA recovers directly on AVFoundation; otherwise native
+            # encoded transports drop to MJPEG, then screenshot polling.
+            nxt = "avfoundation" if zero_wda else ("mjpeg" if kind in ("hevc", "avfoundation") else "screenshot")
             _log.info("stream %s: auto-recovering via %s (attempt %d/%d)",
                       udid, nxt, n + 1, self.max_recovery)
             self.start_stream(udid, provider=nxt, fps=fps, _recovery=True)

@@ -16,18 +16,40 @@
     <div class="block">
       <label class="muted">{{ t("control.textInput") }}</label>
       <div class="row">
-        <input v-model="text" style="flex: 1; min-width: 0" :placeholder="t('control.typePlaceholder')" @keyup.enter="sendText" />
-        <button class="primary" @click="sendText">{{ t("control.send") }}</button>
+        <input v-model="text" style="flex: 1; min-width: 0" :placeholder="t('control.typePlaceholder')" @keyup.enter="sendText('keystroke')" />
+        <button class="primary" @click="sendText('keystroke')">{{ t("control.send") }}</button>
+        <button v-if="!isAndroid" @click="sendText('paste')">{{ t("control.pasteSend") }}</button>
       </div>
       <div class="row" style="flex-wrap: wrap; margin-top: 6px">
         <button @click="ctrl.sendKey('backspace')" :title="t('control.backspace')">⌫</button>
         <button @click="ctrl.sendKey('enter')" :title="t('control.return')">{{ t("control.enter") }}</button>
         <button @click="ctrl.sendKey('space')">{{ t("control.space") }}</button>
+        <template v-if="!isAndroid">
+          <button @click="ctrl.sendKey('switch_lang')">{{ t("control.switchLang") }}</button>
+          <button @click="ctrl.sendKey('escape')">{{ t("control.escape") }}</button>
+        </template>
         <template v-if="isAndroid">
           <button @click="ctrl.sendKey('back')">{{ t("control.back") }}</button>
           <button @click="ctrl.sendKey('home')">{{ t("control.home") }}</button>
           <button @click="ctrl.sendKey('recent')">{{ t("control.recent") }}</button>
         </template>
+      </div>
+    </div>
+
+    <div v-if="!isAndroid && hidStatus?.configured" class="block">
+      <label class="muted">{{ t("hid.unlockTitle") }}</label>
+      <div class="row">
+        <input
+          v-model="passcode"
+          type="password"
+          autocomplete="off"
+          style="flex: 1; min-width: 0"
+          :placeholder="t('hid.passcodePlaceholder')"
+          @keyup.enter="doHidUnlock"
+        />
+        <button class="primary" :disabled="unlocking" @click="doHidUnlock">
+          {{ t("hid.wakeUnlock") }}
+        </button>
       </div>
     </div>
 
@@ -104,13 +126,14 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { useControl } from "../composables/useControl";
 import { useClipboardSync } from "../composables/useClipboardSync";
 import { useDevices } from "../composables/useDevices";
 import { useUiI18n } from "../composables/useUiI18n";
 import { useToast } from "../composables/useToast";
 import { appsApi } from "../api/apps";
+import { controlApi } from "../api/control";
 import SelectMenu from "./SelectMenu.vue";
 
 const props = defineProps({ udid: { type: String, required: true } });
@@ -122,6 +145,36 @@ const isAndroid = computed(() => devices.value.find((d) => d.udid === props.udid
 const ctrl = useControl(props.udid);
 const text = ref("");
 const bundleId = ref("");
+const passcode = ref("");
+const unlocking = ref(false);
+const hidStatus = ref(null);
+
+async function loadHidStatus() {
+  if (isAndroid.value) {
+    hidStatus.value = null;
+    return;
+  }
+  try {
+    hidStatus.value = await controlApi.getHidStatus(props.udid);
+  } catch {
+    hidStatus.value = null;
+  }
+}
+
+async function doHidUnlock() {
+  if (unlocking.value) return;
+  const code = passcode.value;
+  passcode.value = "";
+  unlocking.value = true;
+  try {
+    await ctrl.hidUnlock(code);
+    toast(t("hid.unlockSent"), "ok");
+  } catch (e) {
+    toast(e?.message || t("errors.generic"), "err");
+  } finally {
+    unlocking.value = false;
+  }
+}
 
 // Installed apps for the launch/terminate picker (replaces free-text bundle id).
 const apps = ref([]);
@@ -144,7 +197,14 @@ async function loadApps() {
     appsLoading.value = false;
   }
 }
-onMounted(loadApps);
+onMounted(() => {
+  loadApps();
+  loadHidStatus();
+});
+watch(() => props.udid, () => {
+  loadApps();
+  loadHidStatus();
+});
 const clip = ref("");
 const alert = ref({ present: false, text: "", buttons: [] });
 const alertChecked = ref(false);
@@ -158,9 +218,9 @@ async function doAlert(action) {
   await checkAlert();
 }
 
-async function sendText() {
+async function sendText(method = "keystroke") {
   if (!text.value) return;
-  await ctrl.input(text.value);
+  await ctrl.input(text.value, method);
   text.value = "";
   if (!ctrl.error.value) toast(t("toast.textSent"));
 }

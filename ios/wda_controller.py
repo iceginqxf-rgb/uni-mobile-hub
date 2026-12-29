@@ -251,6 +251,16 @@ class WDAController:
         self._session_request("POST", "/wda/setPasteboard",
                               json={"content": content, "contentType": "plaintext"})
 
+    def set_pasteboard_image(self, png_bytes: bytes) -> None:
+        """Write PNG image bytes to the device clipboard."""
+        content = base64.b64encode(png_bytes).decode("ascii")
+        self._session_request("POST", "/wda/setPasteboard",
+                              json={"content": content, "contentType": "image"})
+
+    def open_url(self, url: str) -> None:
+        """Open a URL or scheme (e.g. https://, shortcuts://) on the device via WDA."""
+        self._session_request("POST", "/url", json={"url": url})
+
     def get_pasteboard(self) -> str:
         """Read the device clipboard. NOTE: iOS only allows this when WDA is in
         the foreground; in the background it returns empty (an OS restriction,
@@ -365,10 +375,34 @@ class WDAController:
                 ErrorCode.SCREENSHOT_FAILED, "Bad base64 in WDA screenshot", {}
             ) from exc
 
+    def _screen_size_from_wda_screen(self) -> Optional[Tuple[int, int]]:
+        sid = self._session()
+        try:
+            resp = self._request("GET", f"/session/{sid}/wda/screen")
+            data = resp.json() or {}
+        except (AppError, ValueError, TypeError):
+            return None
+        scr = data.get("value") or {}
+        sz = scr.get("screenSize") or {}
+        sw = int(sz.get("width", 0) or 0)
+        sh = int(sz.get("height", 0) or 0)
+        if sw > 0 and sh > 0:
+            return sw, sh
+        return None
+
     def get_window_size(self) -> Tuple[int, int]:
+        screen_sz = self._screen_size_from_wda_screen()
+        if screen_sz is not None:
+            return screen_sz
         data = self._session_json("GET", "/window/size")
         val = data.get("value") or {}
-        return int(val.get("width", 0)), int(val.get("height", 0))
+        w = int(val.get("width", 0) or 0)
+        h = int(val.get("height", 0) or 0)
+        if w > 0 and w == h:
+            retry_sz = self._screen_size_from_wda_screen()
+            if retry_sz is not None:
+                return retry_sz
+        return w, h
 
     def get_orientation(self) -> str:
         data = self._session_json("GET", "/orientation")

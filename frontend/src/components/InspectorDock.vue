@@ -30,6 +30,7 @@
         <QuickActionsCard :udid="udid" />
       </div>
       <ControlPanel v-show="tab === 'control'" :udid="udid" />
+      <QrPanel v-show="tab === 'qr'" :udid="udid" :active="open && tab === 'qr'" />
       <ReplayPanel v-show="tab === 'replay'" :udid="udid" />
       <AutomationPanel v-if="!isAndroid" v-show="tab === 'automation'" :udid="udid" />
       <AppsPanel v-show="tab === 'apps'" :udid="udid" />
@@ -45,6 +46,7 @@ import ReservationCard from "./ReservationCard.vue";
 import DeviceInfoCard from "./DeviceInfoCard.vue";
 import QuickActionsCard from "./QuickActionsCard.vue";
 import ControlPanel from "./ControlPanel.vue";
+import QrPanel from "./QrPanel.vue";
 import ReplayPanel from "./ReplayPanel.vue";
 import AutomationPanel from "./AutomationPanel.vue";
 import AppsPanel from "./AppsPanel.vue";
@@ -56,6 +58,7 @@ import { useUiI18n } from "../composables/useUiI18n";
 const props = defineProps({
   udid: { type: String, required: true },
   open: { type: Boolean, default: true },
+  requestedTab: { type: Object, default: null },
 });
 defineEmits(["close"]);
 
@@ -71,6 +74,7 @@ const tabs = computed(() =>
   [
     { key: "info", label: t("inspector.info") },
     { key: "control", label: t("control.title") },
+    { key: "qr", label: t("qr.tab") },
     { key: "replay", label: t("replay.tab") },
     { key: "automation", label: t("automation.title") },
     { key: "apps", label: t("apps.title") },
@@ -82,6 +86,12 @@ const tabs = computed(() =>
 watch(isAndroid, (and) => {
   if (and && tab.value === "automation") tab.value = "control";
 });
+watch(
+  () => props.requestedTab,
+  (req) => {
+    if (req?.tab) tab.value = req.tab;
+  },
+);
 </script>
 
 <style scoped>

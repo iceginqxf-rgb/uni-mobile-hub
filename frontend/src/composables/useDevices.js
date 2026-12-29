@@ -10,6 +10,7 @@ const backendReachable = ref(null); // did /api/health answer at all?
 const webrtcEnabled = ref(false);
 const hevcAvailable = ref(null); // null until /api/health answers
 const avfoundationAvailable = ref(null); // null until /api/health answers
+const zeroWda = ref(false);
 let _bound = false;
 
 export function useDevices() {
@@ -44,6 +45,7 @@ export function useDevices() {
       webrtcEnabled.value = !!h.webrtc_enabled;
       hevcAvailable.value = !!h.hevc_available;
       avfoundationAvailable.value = !!h.avfoundation_available;
+      zeroWda.value = !!h.zero_wda;
       return h;
     } catch {
       // Request failed → the backend is unreachable (not "pymobiledevice3
@@ -77,5 +79,5 @@ export function useDevices() {
     else devices.value.push(device);
   }
 
-  return { devices, loading, error, backendHealthy, backendReachable, webrtcEnabled, hevcAvailable, avfoundationAvailable, refresh, checkHealth, connect, disconnect, emit };
+  return { devices, loading, error, backendHealthy, backendReachable, webrtcEnabled, hevcAvailable, avfoundationAvailable, zeroWda, refresh, checkHealth, connect, disconnect, emit };
 }

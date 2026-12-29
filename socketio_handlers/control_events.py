@@ -9,11 +9,27 @@ gate entirely (the HTTP API enforces it, so this realtime path must too).
 
 from __future__ import annotations
 
+from typing import Optional
+
+from flask import request
+
 from services.ios_control_service import IOSControlService
 from services.runtime_state import state
 from utils.app_errors import AppError, ErrorCode
 
 _svc = IOSControlService()
+
+
+def _sid() -> Optional[str]:
+    return getattr(request, "sid", None)
+
+
+def _emit_control_error(socketio, payload: dict) -> None:
+    sid = _sid()
+    if sid:
+        socketio.emit("control:error", payload, room=sid)
+    else:
+        socketio.emit("control:error", payload)
 
 
 def register(socketio) -> None:
@@ -31,17 +47,17 @@ def register(socketio) -> None:
 
     @socketio.on("control:touch")
     def _touch(data):
+        udid = (data or {}).get("udid", "")
         try:
             _gate(data)
-            udid = data["udid"]
             state.touch(udid)
             _svc.touch(udid, data)
         except AppError as exc:
-            socketio.emit("stream:error", exc.to_dict())
+            _emit_control_error(socketio, {**exc.to_dict(), "udid": udid})
         except (KeyError, TypeError, ValueError) as exc:
-            socketio.emit(
-                "stream:error",
-                {"success": False, "code": "INTERNAL_ERROR", "message": str(exc)},
+            _emit_control_error(
+                socketio,
+                {"success": False, "code": "INTERNAL_ERROR", "message": str(exc), "udid": udid},
             )
 
 
@@ -58,14 +74,15 @@ def _gate(data) -> None:
 
 
 def _run(socketio, event, data, fn):
+    udid = (data or {}).get("udid", "")
     try:
         _gate(data)
         result = fn()
         socketio.emit(f"{event}:ok", {"success": True, "data": result})
     except AppError as exc:
-        socketio.emit("stream:error", exc.to_dict())
+        _emit_control_error(socketio, {**exc.to_dict(), "udid": udid})
     except (KeyError, TypeError, ValueError) as exc:
-        socketio.emit(
-            "stream:error",
-            {"success": False, "code": "INTERNAL_ERROR", "message": str(exc)},
+        _emit_control_error(
+            socketio,
+            {"success": False, "code": "INTERNAL_ERROR", "message": str(exc), "udid": udid},
         )

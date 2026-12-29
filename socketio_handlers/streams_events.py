@@ -58,12 +58,12 @@ def register(socketio) -> None:
             )
             socketio.emit("stream:status", status, room=udid)
         except AppError as exc:
-            socketio.emit("stream:error", exc.to_dict(), room=udid)
+            socketio.emit("stream:error", {**exc.to_dict(), "udid": udid}, room=udid)
         except Exception as exc:  # noqa: BLE001 — never let a handler crash the worker thread
             _log.exception("stream:start failed unexpectedly for %s", udid)
             socketio.emit(
                 "stream:error",
-                {"code": ErrorCode.INTERNAL_ERROR, "message": str(exc)},
+                {"code": ErrorCode.INTERNAL_ERROR, "message": str(exc), "udid": udid},
                 room=udid,
             )
 

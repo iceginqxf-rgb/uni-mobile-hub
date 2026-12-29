@@ -47,4 +47,5 @@ def health():
         "webrtc_enabled": bool(getattr(adapter, "webrtc", None) and adapter.webrtc.enabled),
         "hevc_available": hevc_enabled and _hevc_available(),
         "avfoundation_available": avf_enabled and _avfoundation_available(),
+        "zero_wda": str(cfg.get("IOS_ZERO_WDA", "0")) == "1",
     }
