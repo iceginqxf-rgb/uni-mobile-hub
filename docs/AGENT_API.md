@@ -39,8 +39,12 @@ X-Agent-Token: <AGENT_API_TOKEN>
 | `POST /api/v1/agent/devices/<udid>/text` | 输入文本：`{"text": "你好", "enter": false}` |
 | `POST /api/v1/agent/devices/<udid>/key` | 按键/系统动作：`{"name": "home"}`（支持 `home`/`back`/`recent`/`lock`/`unlock`/`power`/`enter`/`backspace`/`tab`/`space`/`volumeup`/`volumedown`） |
 | `GET /api/v1/agent/devices/<udid>/apps` | 列出已安装应用（`?system=1` 包含系统应用） |
-| `POST /api/v1/agent/devices/<udid>/open_app` | 启动应用：`{"app": "com.tencent.mm"}`（兼容 `bundle_id` / `package` 字段） |
-| `POST /api/v1/agent/devices/<udid>/close_app` | 结束应用：`{"app": "com.tencent.mm"}` |
+| `POST /api/v1/agent/devices/<udid>/tap_check` | 闭环点击校验：before→tap→wait→after 画面 diff；新增 `status`（`ok` / `unchanged` / `recovered` / `device_touch_dead` / `app_touch_dead` / `page_frozen` / `stream_stale` / `locked` / `system_popup`），连续 2 次 `changed:false` 自动分层判定并按三阶梯恢复（支持 `auto_recover`、`app`/`bundle_id`） |
+| `POST /api/v1/agent/devices/<udid>/hid/heal` | ESP32-HID 自愈：默认 `verify_touch=true`，BLE 重连后执行无害真实触摸复测；复测无变化时返回 `ok:false`、`touch_verified:false`、`status:"heal_retest_failed"`（禁止假 `ok`），同时返回 `hid_ok`、`ble_ok`、`retest` |
+| `POST /api/v1/agent/devices/<udid>/touch/recover` | 手动触发分层触摸诊断与三级自动恢复阶梯（① `hid_heal`+复测 → ② `combo cmd h` 回主屏重进 App+复测 → ③ `restart_app` 重启 App+复测 → 均失败输出 `needs_human:true` 与蓝牙总开关人工指引） |
+| `GET /api/v1/agent/devices/<udid>/touch/diagnostics` | 只读查询设备近期结构化触摸诊断日志（`logs/touch_diagnostics.jsonl`，支持 `?limit=50`） |
+| `POST /api/v1/agent/devices/<udid>/open_app` | 启动应用：`{"app": "com.tencent.mm"}`（兼容 `bundle_id` / `package`；Zero-WDA 自动走 `go-ios launch` 或 HID Spotlight 兜底，不再因无 WDA 返回 409，响应含 `method`） |
+| `POST /api/v1/agent/devices/<udid>/close_app` | 结束应用：`{"app": "com.tencent.mm"}`（Zero-WDA 自动走 `go-ios kill` 或 HID 回主屏兜底，响应含 `method`） |
 
 ---
 

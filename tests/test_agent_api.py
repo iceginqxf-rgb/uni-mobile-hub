@@ -396,6 +396,8 @@ class TestAgentApi(unittest.TestCase):
             )
             self.assertEqual(r_tc.status_code, 200, r_tc.get_json())
             tc_data = r_tc.get_json()["data"]
+            self.assertEqual(tc_data["status"], "ok")
+            self.assertEqual(tc_data["consecutive_unchanged"], 0)
             self.assertTrue(tc_data["changed"])
             self.assertGreater(tc_data["changed_pct"], 5.0)
             self.assertGreater(tc_data["local_changed_pct"], 10.0)

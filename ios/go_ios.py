@@ -366,6 +366,48 @@ class GoIOS:
         code, out, err = self.run(["uninstall", bundle_id], udid=udid, timeout=120)
         return code == 0, (out or err).strip()
 
+    def launch_app(
+        self,
+        udid: str,
+        bundle_id: str,
+        *,
+        kill_existing: bool = False,
+        timeout: int = 20,
+    ) -> Tuple[bool, str]:
+        """Launch an installed app via ``ios launch <bundle_id> [--kill-existing]``."""
+        args = ["launch", bundle_id]
+        if kill_existing:
+            args.append("--kill-existing")
+        code, out, err = self.run(args, udid=udid, timeout=int(timeout))
+        blob = f"{out}\n{err}".strip()
+        low = blob.lower()
+        ok = (
+            code == 0
+            and '"level":"error"' not in low
+            and '"err":' not in low
+            and "failed to launch" not in low
+        )
+        return ok, blob[-400:]
+
+    def kill_app(
+        self,
+        udid: str,
+        bundle_id: str,
+        *,
+        timeout: int = 15,
+    ) -> Tuple[bool, str]:
+        """Terminate a running app via ``ios kill <bundle_id>``."""
+        code, out, err = self.run(["kill", bundle_id], udid=udid, timeout=int(timeout))
+        blob = f"{out}\n{err}".strip()
+        low = blob.lower()
+        ok = (
+            code == 0
+            and '"level":"error"' not in low
+            and '"err":' not in low
+            and "failed to kill" not in low
+        )
+        return ok, blob[-400:]
+
     def devmode_get(self, udid: str) -> str:
         code, out, err = self.run(["devmode", "get"], udid=udid, timeout=30)
         low = (out + err).lower()

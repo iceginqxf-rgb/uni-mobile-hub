@@ -548,6 +548,13 @@ class ESP32HidRegistry:
                 "ble_name": "",
                 "fw_version": "",
                 "rssi": None,
+                "sub_touch": None,
+                "sub_kbd": None,
+                "sub_consumer": None,
+                "touch_active": None,
+                "tx_count": None,
+                "last_notify_status": None,
+                "ble_reconnects": None,
                 "error": "",
             }
 
@@ -571,6 +578,13 @@ class ESP32HidRegistry:
                         "ble_name": "",
                         "fw_version": "",
                         "rssi": None,
+                        "sub_touch": None,
+                        "sub_kbd": None,
+                        "sub_consumer": None,
+                        "touch_active": None,
+                        "tx_count": None,
+                        "last_notify_status": None,
+                        "ble_reconnects": None,
                         "error": "",
                     }
                     try:
@@ -584,6 +598,13 @@ class ESP32HidRegistry:
                                 "ble_name": str(data.get("ble_name") or ""),
                                 "fw_version": str(data.get("fw_version") or ""),
                                 "rssi": data.get("rssi"),
+                                "sub_touch": data.get("sub_touch"),
+                                "sub_kbd": data.get("sub_kbd"),
+                                "sub_consumer": data.get("sub_consumer"),
+                                "touch_active": data.get("touch_active"),
+                                "tx_count": data.get("tx_count"),
+                                "last_notify_status": data.get("last_notify_status"),
+                                "ble_reconnects": data.get("ble_reconnects"),
                                 "error": "",
                             }
                         )

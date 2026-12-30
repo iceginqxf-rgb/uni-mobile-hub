@@ -21,6 +21,7 @@ from services import auth_service, get_adapter, ocr_service
 from services import reservation_service as reservations
 from services.ios_app_service import IOSAppService
 from services.ios_control_service import ios_control_service
+from services.touch_recovery import TouchStatus, touch_recovery_service
 from services.request_validators import require
 from services.reservation_service import ReservationError
 from services.runtime_state import state
@@ -456,11 +457,19 @@ def agent_hid_orientation(udid: str):
 def agent_hid_heal(udid: str):
     _ensure_ready(udid, require_wda=False)
     body = _body()
-    return ios_control_service.hid_heal(
-        udid,
-        full=bool(body.get("full", True)),
-        refresh_zoom=bool(body.get("refresh_zoom", True)),
-    )
+    kwargs: Dict[str, Any] = {
+        "full": _as_bool(body.get("full"), True),
+        "refresh_zoom": _as_bool(body.get("refresh_zoom"), True),
+        "verify_touch": _as_bool(body.get("verify_touch"), True),
+    }
+    if body.get("retest_point") is not None:
+        kwargs["retest_point"] = body.get("retest_point")
+    if body.get("probe_mode") is not None:
+        kwargs["probe_mode"] = str(body.get("probe_mode"))
+    caller_app = str(body.get("app") or body.get("bundle_id") or "").strip()
+    if caller_app:
+        kwargs["caller_app"] = caller_app
+    return ios_control_service.hid_heal(udid, **kwargs)
 
 
 @bp.post("/devices/<udid>/hid/unlock")
@@ -522,17 +531,45 @@ def _run_tap_check(
     crop: Optional[Tuple[float, float, float, float]] = None,
     region: Optional[Tuple[float, float, float, float]] = None,
     before_raw: Optional[bytes] = None,
+    auto_recover: bool = True,
+    caller_app: Optional[str] = None,
+    app_name: Optional[str] = None,
+    failure_threshold: Optional[int] = None,
 ) -> Dict[str, Any]:
     shot_source = "wda"
+    before_meta: Dict[str, Any] = {"bytes": before_raw, "source": shot_source, "frame_seq": None, "frame_ts": None}
     if before_raw is None:
-        before_shot = ios_control_service.screenshot(udid, as_base64=False, prefer_stream=prefer_stream)
-        before_raw = before_shot["bytes"]
-        shot_source = str(before_shot.get("source") or shot_source)
+        before_meta = touch_recovery_service.capture_frame(udid, prefer_stream=prefer_stream)
+        before_raw = before_meta["bytes"]
+        shot_source = str(before_meta.get("source") or shot_source)
+
+    # Precheck hook (TASK-2 seam): halt before sending tap if screen is locked / blocked
+    guard = touch_recovery_service.run_screen_guard(udid, before_raw, stage="tap_check")
+    if guard is not None:
+        resp_guard: Dict[str, Any] = {
+            **guard,
+            "source": shot_source,
+            "grid": grid,
+            "grid_step": grid_step if grid else None,
+            "cropped": crop is not None,
+        }
+        if include_image and before_raw:
+            out_bytes, out_sz, orig_sz = _encode_processed_frame(
+                before_raw, max_dim=max_dim, crop=crop, grid=grid, grid_step=grid_step, quality=quality
+            )
+            resp_guard.update({
+                "image": to_data_url(out_bytes, "image/jpeg"),
+                "image_size": list(out_sz),
+                "original_size": list(orig_sz),
+                "bytes": len(out_bytes),
+            })
+        return resp_guard
+
     tap_res = ios_control_service.tap(udid, tap_body)
     time.sleep(wait_s)
-    after_shot = ios_control_service.screenshot(udid, as_base64=False, prefer_stream=prefer_stream)
-    after_raw = after_shot["bytes"]
-    shot_source = str(after_shot.get("source") or shot_source)
+    after_meta = touch_recovery_service.capture_frame(udid, prefer_stream=prefer_stream)
+    after_raw = after_meta["bytes"]
+    shot_source = str(after_meta.get("source") or shot_source)
 
     tap_xy = _resolve_tap_norm_xy(dev, tap_body, tap_res)
     metrics = image_diff_metrics(
@@ -544,11 +581,14 @@ def _run_tap_check(
         pixel_pct_threshold=pixel_pct_threshold,
         local_pct_threshold=local_pct_threshold,
     )
+    stale, stale_info = touch_recovery_service.is_stream_stale(udid, before_meta, after_meta)
+
     resp: Dict[str, Any] = {
         "ok": True,
+        "status": TouchStatus.OK.value,
         "tap": [round(tap_xy[0], 4), round(tap_xy[1], 4)] if tap_xy else None,
         "result": tap_res,
-        "changed": metrics["changed"],
+        "changed": bool(metrics["changed"] and not stale),
         "diff_score": metrics["diff_score"],
         "changed_pct": metrics["changed_pct"],
         "local_changed_pct": metrics["local_changed_pct"],
@@ -557,7 +597,113 @@ def _run_tap_check(
         "grid_step": grid_step if grid else None,
         "cropped": crop is not None,
     }
-    if include_image:
+
+    if stale:
+        fg = ios_control_service.get_foreground_app(udid, caller_app=caller_app)
+        diag = touch_recovery_service.diagnose_failure(
+            udid,
+            caller_app=caller_app,
+            prefer_stream=prefer_stream,
+            stream_already_stale=True,
+            stream_stale_info=stale_info,
+        )
+        touch_recovery_service.write_diagnostic_log(
+            udid=udid,
+            app=fg,
+            diagnosis_status=TouchStatus.STREAM_STALE.value,
+            heal_before_retest={"trigger": metrics, "stale_info": stale_info},
+            heal_after_retest=None,
+            ladder_steps=[],
+            recovered_at_step=None,
+            final_status=TouchStatus.STREAM_STALE.value,
+            needs_human=False,
+            manual_action=None,
+        )
+        resp.update({
+            "ok": False,
+            "status": TouchStatus.STREAM_STALE.value,
+            "foreground": fg,
+            "diagnosis": diag,
+            "consecutive_unchanged": touch_recovery_service.get_failure_streak(udid),
+        })
+    elif metrics["changed"]:
+        touch_recovery_service.record_tap_outcome(udid, changed=True)
+        resp["status"] = TouchStatus.OK.value
+        resp["consecutive_unchanged"] = 0
+    else:
+        streak = touch_recovery_service.record_tap_outcome(udid, changed=False)
+        eff_threshold = (
+            max(1, int(failure_threshold))
+            if failure_threshold is not None
+            else touch_recovery_service.failure_threshold
+        )
+        resp["consecutive_unchanged"] = streak
+        if streak < eff_threshold:
+            resp["status"] = TouchStatus.UNCHANGED.value
+        elif auto_recover:
+            rec = touch_recovery_service.recover(
+                udid,
+                retest_point=tap_xy,
+                caller_app=caller_app,
+                app_name=app_name,
+                prefer_stream=prefer_stream,
+                wait_s=min(wait_s, 0.5),
+                trigger_metrics=metrics,
+            )
+            if rec.get("blocked"):
+                resp.update({
+                    **rec,
+                    "source": shot_source,
+                    "grid": grid,
+                    "grid_step": grid_step if grid else None,
+                    "cropped": crop is not None,
+                })
+            else:
+                if rec.get("after_bytes"):
+                    after_raw = rec["after_bytes"]
+                resp.update({
+                    "ok": bool(rec.get("ok")),
+                    "status": rec["status"],
+                    "consecutive_unchanged": 0 if rec.get("ok") else streak,
+                    "recovered": bool(rec.get("ok")),
+                    "recovered_at_step": rec.get("recovered_at_step"),
+                    "failed_at_step": rec.get("failed_at_step"),
+                    "needs_human": bool(rec.get("needs_human", False)),
+                    "manual_action": rec.get("manual_action"),
+                    "foreground": rec.get("foreground"),
+                    "diagnosis": rec.get("diagnosis"),
+                    "ladder_steps": rec.get("ladder_steps"),
+                })
+        else:
+            diag = touch_recovery_service.diagnose_failure(
+                udid,
+                caller_app=caller_app,
+                prefer_stream=prefer_stream,
+                wait_s=min(wait_s, 0.5),
+            )
+            if diag.get("blocked"):
+                resp.update({**diag["guard"]})
+            else:
+                touch_recovery_service.write_diagnostic_log(
+                    udid=udid,
+                    app=diag["foreground"],
+                    diagnosis_status=diag["status"],
+                    heal_before_retest={"trigger": metrics, "system_probe": diag.get("system_probe")},
+                    heal_after_retest=None,
+                    ladder_steps=[],
+                    recovered_at_step=None,
+                    final_status=diag["status"],
+                    needs_human=False,
+                    manual_action=None,
+                )
+                resp.update({
+                    "ok": False,
+                    "status": diag["status"],
+                    "foreground": diag["foreground"],
+                    "diagnosis": diag,
+                })
+
+    if include_image and after_raw:
         out_bytes, out_sz, orig_sz = _encode_processed_frame(
             after_raw, max_dim=max_dim, crop=crop, grid=grid, grid_step=grid_step, quality=quality
         )
@@ -573,7 +719,7 @@ def _run_tap_check(
 @bp.post("/devices/<udid>/tap_check")
 @api
 def agent_tap_check(udid: str):
-    """Atomic closed-loop tap: before -> tap -> wait -> after -> diff + compressed frame."""
+    """Atomic closed-loop tap: before -> tap -> wait -> after -> diff + layered diagnosis & recovery."""
     body = _body()
     source = str(body.get("source") or "auto").strip().lower()
     wait_s = _as_float(body.get("wait"), 0.6, lo=0.1, hi=5.0)
@@ -587,6 +733,14 @@ def agent_tap_check(udid: str):
     include_image = _as_bool(body.get("include_image"), True)
     crop = _parse_rect_param(body.get("crop"), "crop")
     region = _parse_rect_param(body.get("region"), "region")
+    auto_recover = _as_bool(body.get("auto_recover"), True)
+    caller_app = str(body.get("app") or body.get("bundle_id") or "").strip() or None
+    app_name = str(body.get("app_name") or "").strip() or None
+    fail_threshold = (
+        _as_int(body.get("failure_threshold"), 2, lo=1, hi=10)
+        if body.get("failure_threshold") is not None
+        else None
+    )
 
     prefer_stream, need_shot_wda = _screenshot_prefs(udid, source)
     need_tap_wda = not esp32_hid_registry.should_use_hid(udid)
@@ -598,6 +752,8 @@ def agent_tap_check(udid: str):
         local_pct_threshold=local_pct_threshold,
         max_dim=max_dim, quality=quality, grid=grid, grid_step=grid_step,
         include_image=include_image, crop=crop, region=region,
+        auto_recover=auto_recover, caller_app=caller_app, app_name=app_name,
+        failure_threshold=fail_threshold,
     )
 
 
@@ -880,6 +1036,8 @@ def _exec_batch_step(
             udid,
             full=_as_bool(step.get("full"), True),
             refresh_zoom=_as_bool(step.get("refresh_zoom"), True),
+            verify_touch=_as_bool(step.get("verify_touch"), True),
+            retest_point=step.get("retest_point"),
         ), None, None
     raise AppError(ErrorCode.BAD_REQUEST, f"Unsupported batch action: {action}")
 
@@ -1156,12 +1314,65 @@ def agent_apps(udid: str):
 @bp.post("/devices/<udid>/open_app")
 @api
 def agent_open_app(udid: str):
-    _ensure_ready(udid)
-    return ios_control_service.launch_app(udid, _normalize_app_id(_body()))
+    body = _body()
+    need_wda = not (_is_zero_wda_device(udid) or esp32_hid_registry.is_configured(udid))
+    _ensure_ready(udid, require_wda=need_wda)
+    return ios_control_service.launch_app(
+        udid,
+        _normalize_app_id(body),
+        kill_existing=_as_bool(body.get("kill_existing"), False),
+        app_name=str(body.get("app_name") or body.get("name") or "").strip() or None,
+    )
 
 
 @bp.post("/devices/<udid>/close_app")
 @api
 def agent_close_app(udid: str):
-    _ensure_ready(udid)
-    return ios_control_service.terminate_app(udid, _normalize_app_id(_body()))
+    body = _body()
+    need_wda = not (_is_zero_wda_device(udid) or esp32_hid_registry.is_configured(udid))
+    _ensure_ready(udid, require_wda=need_wda)
+    return ios_control_service.terminate_app(udid, _normalize_app_id(body))
+
+
+@bp.get("/devices/<udid>/touch/diagnostics")
+@api
+def agent_touch_diagnostics(udid: str):
+    """Read-only query for recent structured touch failure diagnostics."""
+    user = auth_service.current_user()
+    if not user:
+        raise AppError(ErrorCode.UNAUTHORIZED, "Authentication required")
+    limit = _as_int(request.args.get("limit"), 50, lo=1, hi=500)
+    records = touch_recovery_service.read_diagnostics(udid, limit=limit)
+    return {
+        "udid": udid,
+        "count": len(records),
+        "consecutive_unchanged": touch_recovery_service.get_failure_streak(udid),
+        "records": records,
+    }
+
+
+@bp.post("/devices/<udid>/touch/recover")
+@api
+def agent_touch_recover(udid: str):
+    """Run layered touch diagnosis and the 3-step automatic recovery ladder."""
+    _ensure_ready(udid, require_wda=False)
+    body = _body()
+    source = str(body.get("source") or "auto").strip().lower()
+    prefer_stream, _ = _screenshot_prefs(udid, source)
+    caller_app = str(body.get("app") or body.get("bundle_id") or "").strip() or None
+    app_name = str(body.get("app_name") or "").strip() or None
+    retest_point = body.get("retest_point")
+    if retest_point is None and body.get("nx") is not None and body.get("ny") is not None:
+        retest_point = (body.get("nx"), body.get("ny"))
+    wait_s = _as_float(body.get("wait"), 0.45, lo=0.05, hi=5.0)
+    settle_s = _as_float(body.get("settle"), 0.8, lo=0.0, hi=10.0)
+    res = touch_recovery_service.recover(
+        udid,
+        retest_point=retest_point,
+        caller_app=caller_app,
+        app_name=app_name,
+        prefer_stream=prefer_stream,
+        wait_s=wait_s,
+        settle_s=settle_s,
+    )
+    return {k: v for k, v in res.items() if k != "after_bytes"}

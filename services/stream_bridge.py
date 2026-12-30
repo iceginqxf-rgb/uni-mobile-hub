@@ -57,6 +57,8 @@ class StreamSession:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._seq = 0
+        self._frame_lock = threading.Lock()
+        self._frame_seq = 0
         self.provider_name = getattr(provider, "name", "unknown")
         self._latest_jpeg: Optional[bytes] = None
         self._latest_ts: float = 0.0
@@ -99,8 +101,10 @@ class StreamSession:
                 time.sleep(0.1)
                 continue
             misses = 0
-            self._latest_jpeg = frame
-            self._latest_ts = time.monotonic()
+            with self._frame_lock:
+                self._latest_jpeg = frame
+                self._latest_ts = time.monotonic()
+                self._frame_seq += 1
             # Pace output.
             wait = min_interval - (time.perf_counter() - last)
             if wait > 0:
@@ -133,12 +137,25 @@ class StreamSession:
             thread.join(timeout=2)
         _emit_safe("stream:stopped", {"udid": self.udid}, self.udid)
 
+    @property
+    def frame_seq(self) -> int:
+        with self._frame_lock:
+            return self._frame_seq
+
+    def latest_frame_info(self, max_age: float = 5.0) -> Optional[tuple[bytes, int, float]]:
+        with self._frame_lock:
+            jpeg = self._latest_jpeg
+            seq = self._frame_seq
+            ts = self._latest_ts
+        if jpeg is None:
+            return None
+        if (time.monotonic() - ts) > max_age:
+            return None
+        return (jpeg, seq, ts)
+
     def latest_jpeg(self, max_age: float = 5.0) -> Optional[bytes]:
-        if self._latest_jpeg is None:
-            return None
-        if (time.monotonic() - self._latest_ts) > max_age:
-            return None
-        return self._latest_jpeg
+        info = self.latest_frame_info(max_age=max_age)
+        return info[0] if info is not None else None
 
     def status(self) -> dict:
         alive = bool(self._thread and self._thread.is_alive())
