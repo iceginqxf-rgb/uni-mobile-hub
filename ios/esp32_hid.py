@@ -373,18 +373,34 @@ class ESP32HidClient:
         return self.rel_move(dx=dx, dy=0, wheel=wheel, buttons=0)
 
     def input_text(self, text: str, delay_ms: int = 30) -> dict:
+        text = str(text)
         delay = int(delay_ms)
         if self.humanize:
             delay = max(15, min(180, delay + random.randint(-8, 8)))
-        return self._request(
+        res = self._request(
             "POST",
             "/type",
             {
-                "text": str(text),
+                "text": text,
                 "delay_ms": max(8, min(300, delay)),
             },
-            timeout=max(self.timeout, 1.5 + len(str(text)) * (delay + 30) / 1000.0),
+            timeout=max(self.timeout, 1.5 + len(text) * (delay + 30) / 1000.0),
         )
+        if not isinstance(res, dict):
+            res = {"raw": res}
+        # Firmware skips unmappable chars silently; never let that surface as success.
+        expected = sum(
+            1
+            for ch in text
+            if 0x20 <= ord(ch) <= 0x7E or ch in ("\r", "\n", "\t", "\b")
+        )
+        sent = int(res.get("sent") or 0)
+        res["sent"] = sent
+        res["expected"] = expected
+        res["partial"] = bool(sent < expected)
+        if expected > 0 and res["partial"]:
+            res["ok"] = False
+        return res
 
     def key(self, name: str) -> dict:
         return self._request("POST", "/key", {"key": str(name)})
