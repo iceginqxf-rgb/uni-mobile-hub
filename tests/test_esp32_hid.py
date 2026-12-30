@@ -549,28 +549,82 @@ def test_hid_heal_methods_and_routes(monkeypatch):
         udid="ios-heal-1", platform="ios", source="ios", name="iPhone",
         local_wda_port=None, connected=True,
     )
+    from services.touch_recovery import touch_recovery_service
+
+    pass_retest = {
+        "ok": True,
+        "changed": True,
+        "stale": False,
+        "status": "ok",
+        "probe": "system_control_center",
+        "diff_score": 14.5,
+        "changed_pct": 32.0,
+        "local_changed_pct": None,
+    }
+    fail_retest = {
+        "ok": False,
+        "changed": False,
+        "stale": False,
+        "status": "heal_retest_failed",
+        "probe": "system_control_center",
+        "diff_score": 0.0,
+        "changed_pct": 0.0,
+        "local_changed_pct": None,
+    }
+
     try:
-        # Happy path: release_all -> zoom_refresh -> ble_reconnect
+        # Happy path: release_all -> zoom_refresh -> ble_reconnect -> touch_retest
         with (
             patch("services.ios_control_service.get_adapter", return_value=fake_adapter),
             patch("services.ios_control_service.time.sleep"),
-            patch.object(client_obj, "health", return_value={"ok": True, "ble_connected": True, "ble_encrypted": True, "ble_name": "UMH-HEAL", "fw_version": "2.1-heal-ota"}),
+            patch.object(touch_recovery_service, "run_touch_retest", return_value=pass_retest) as mock_retest,
+            patch.object(client_obj, "health", return_value={
+                "ok": True, "ble_connected": True, "ble_encrypted": True,
+                "ble_name": "UMH-HEAL", "fw_version": "2.1-heal-ota",
+                "sub_touch": 1, "sub_kbd": 1, "sub_consumer": 1,
+                "touch_active": False, "tx_count": 42, "last_notify_status": 0, "ble_reconnects": 2,
+            }),
             patch.object(client_obj, "release_all", return_value={"ok": True}) as mock_rel,
             patch.object(client_obj, "ble_reconnect", return_value={"ok": True}) as mock_rec,
             patch.object(client_obj, "reboot", return_value={"ok": True}) as mock_rb,
         ):
             res = svc.hid_heal("ios-heal-1", full=True, refresh_zoom=True)
             assert res["ok"] is True
+            assert res["hid_ok"] is True
+            assert res["ble_ok"] is True
+            assert res["touch_verified"] is True
+            assert res["status"] == "ok"
+            assert res["hid"]["sub_touch"] == 1
+            assert res["hid"]["tx_count"] == 42
             mock_rel.assert_called_once()
             mock_rec.assert_called_once_with(delay_ms=1200)
             mock_rb.assert_not_called()
-            assert [s["step"] for s in res["steps"]] == ["release_all", "zoom_refresh", "ble_reconnect"]
+            mock_retest.assert_called_once()
+            assert [s["step"] for s in res["steps"]] == ["release_all", "zoom_refresh", "ble_reconnect", "touch_retest"]
             assert fake_adapter.accessibility.call_count == 3
 
-        # Escalation path: ble_reconnect fails -> reboot_fallback runs
+        # No fake ok: BLE reconnects, but touch retest sees unchanged screen -> ok MUST be False
         with (
             patch("services.ios_control_service.get_adapter", return_value=fake_adapter),
             patch("services.ios_control_service.time.sleep"),
+            patch.object(touch_recovery_service, "run_touch_retest", return_value=fail_retest),
+            patch.object(touch_recovery_service, "write_diagnostic_log"),
+            patch.object(client_obj, "health", return_value={"ok": True, "ble_connected": True, "ble_encrypted": True, "ble_name": "UMH-HEAL", "fw_version": "2.1-heal-ota"}),
+            patch.object(client_obj, "release_all", return_value={"ok": True}),
+            patch.object(client_obj, "ble_reconnect", return_value={"ok": True}),
+        ):
+            res_fail = svc.hid_heal("ios-heal-1", full=True, refresh_zoom=False)
+            assert res_fail["ok"] is False
+            assert res_fail["hid_ok"] is True
+            assert res_fail["ble_ok"] is True
+            assert res_fail["touch_verified"] is False
+            assert res_fail["status"] == "heal_retest_failed"
+
+        # Escalation path: ble_reconnect fails -> reboot_fallback runs -> retest passes
+        with (
+            patch("services.ios_control_service.get_adapter", return_value=fake_adapter),
+            patch("services.ios_control_service.time.sleep"),
+            patch.object(touch_recovery_service, "run_touch_retest", return_value=pass_retest),
             patch.object(client_obj, "health", return_value={"ok": True, "ble_connected": True, "ble_encrypted": True, "ble_name": "UMH-HEAL", "fw_version": "2.1-heal-ota"}),
             patch.object(client_obj, "release_all", return_value={"ok": True}),
             patch.object(client_obj, "ble_reconnect", side_effect=AppError(ErrorCode.INTERNAL_ERROR, "404")),
@@ -589,12 +643,12 @@ def test_hid_heal_methods_and_routes(monkeypatch):
                 r1 = flask_client.post("/api/devices/ios-heal-1/hid/heal", json={"full": True, "refresh_zoom": True})
                 assert r1.status_code == 200
                 assert r1.get_json()["data"]["ok"] is True
-                m1.assert_called_once_with("ios-heal-1", full=True, refresh_zoom=True)
+                m1.assert_called_once_with("ios-heal-1", full=True, refresh_zoom=True, verify_touch=True)
             with patch("api.agent_api.ios_control_service.hid_heal", return_value={"ok": True, "steps": [], "hid": {"ble_connected": True}}) as m2:
                 r2 = flask_client.post("/api/v1/agent/devices/ios-heal-1/hid/heal", json={"full": False, "refresh_zoom": False})
                 assert r2.status_code == 200
                 assert r2.get_json()["data"]["ok"] is True
-                m2.assert_called_once_with("ios-heal-1", full=False, refresh_zoom=False)
+                m2.assert_called_once_with("ios-heal-1", full=False, refresh_zoom=False, verify_touch=True)
     finally:
         if prev_dev is None:
             state.devices.pop("ios-heal-1", None)

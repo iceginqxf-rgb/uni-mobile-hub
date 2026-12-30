@@ -301,9 +301,11 @@ async function runHidHeal() {
   if (!hidStatus.value?.configured || hidHealing.value) return;
   hidHealing.value = true;
   try {
-    const res = await controlApi.hidHeal(props.udid, { full: true, refresh_zoom: true });
+    const res = await controlApi.hidHeal(props.udid, { full: true, refresh_zoom: true, verify_touch: true });
     if (res?.hid) hidStatus.value = res.hid;
     if (res?.ok) pushToast(t("hid.healOk"), "ok");
+    else if (res?.status === "heal_retest_failed") pushToast(t("hid.healRetestFailed"), "err");
+    else if (res?.status === "stream_stale") pushToast(t("hid.healStreamStale"), "err");
     else pushToast(t("hid.healWarn"), "err");
   } catch (e) {
     pushToast(e?.message || t("errors.generic"), "err");

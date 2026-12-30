@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
-from typing import Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from ios.esp32_hid import (
     esp32_hid_registry,
@@ -27,6 +28,8 @@ _log = get_logger(__name__)
 class IOSControlService:
     _touch_starts: Dict[str, Tuple[float, float, float]] = {}
     _last_geom_refresh: Dict[str, float] = {}
+    _foreground_lock = threading.Lock()
+    _foreground_apps: Dict[str, str] = {}
 
     @classmethod
     def _device_size(cls, udid: str, controller, *, refresh: bool = False) -> Tuple[int, int]:
@@ -658,8 +661,22 @@ class IOSControlService:
         return esp32_hid_registry.set_orientation(udid, orientation)
 
     @classmethod
-    def hid_heal(cls, udid: str, *, full: bool = True, refresh_zoom: bool = True) -> dict:
-        """Hands-free ESP32-HID self-heal: release stuck inputs, refresh Zoom gate, reconnect BLE."""
+    def hid_heal(
+        cls,
+        udid: str,
+        *,
+        full: bool = True,
+        refresh_zoom: bool = True,
+        verify_touch: bool = True,
+        retest_point: Any = None,
+        probe_mode: str = "system",
+        wait_s: float = 0.45,
+        caller_app: Optional[str] = None,
+        _from_ladder: bool = False,
+    ) -> dict:
+        """Hands-free ESP32-HID self-heal: release stuck inputs, refresh Zoom gate,
+        reconnect BLE, and (by default) execute a harmless real touch retest so
+        BLE-only recovery can never report a false ``ok: true``."""
         client = esp32_hid_registry.get_client(udid)
         if client is None:
             raise AppError(
@@ -740,10 +757,108 @@ class IOSControlService:
 
         esp32_hid_registry.invalidate(udid)
         final_st = esp32_hid_registry.status(udid, refresh=True)
+        hid_ok = bool(final_st.get("online") and final_st.get("ble_connected"))
+        ble_ok = bool(final_st.get("ble_connected"))
+
+        from services.touch_recovery import TouchStatus, touch_recovery_service
+
+        if not verify_touch:
+            return {
+                "ok": hid_ok,
+                "hid_ok": hid_ok,
+                "ble_ok": ble_ok,
+                "touch_verified": None,
+                "status": TouchStatus.OK.value if hid_ok else TouchStatus.DEVICE_TOUCH_DEAD.value,
+                "steps": steps,
+                "hid": final_st,
+            }
+
+        if not hid_ok:
+            retest_skipped = {"skipped": True, "reason": "hid_not_connected", "changed": False}
+            steps.append({"step": "touch_retest", "ok": False, "skipped": True, "reason": "hid_not_connected"})
+            if not _from_ladder:
+                fg = cls.get_foreground_app(udid, caller_app=caller_app)
+                touch_recovery_service.write_diagnostic_log(
+                    udid=udid,
+                    app=fg,
+                    diagnosis_status=TouchStatus.DEVICE_TOUCH_DEAD.value,
+                    heal_before_retest={"hid_ok": False, "ble_ok": ble_ok},
+                    heal_after_retest=retest_skipped,
+                    ladder_steps=steps,
+                    recovered_at_step=None,
+                    final_status=TouchStatus.DEVICE_TOUCH_DEAD.value,
+                    needs_human=False,
+                    manual_action=None,
+                )
+            return {
+                "ok": False,
+                "hid_ok": False,
+                "ble_ok": ble_ok,
+                "touch_verified": False,
+                "status": TouchStatus.DEVICE_TOUCH_DEAD.value,
+                "steps": steps,
+                "hid": final_st,
+                "retest": retest_skipped,
+            }
+
+        # Step D: mandatory harmless real touch retest (never report fake ok)
+        retest = touch_recovery_service.run_touch_retest(
+            udid,
+            retest_point=retest_point,
+            probe_mode=probe_mode,
+            wait_s=wait_s,
+            stage="heal_retest",
+        )
+        if retest.get("blocked"):
+            return {
+                **retest,
+                "hid_ok": hid_ok,
+                "ble_ok": ble_ok,
+                "touch_verified": False,
+                "steps": steps,
+                "hid": final_st,
+            }
+
+        pub_retest = {k: v for k, v in retest.items() if k != "after_bytes"}
+        touch_verified = bool(retest.get("ok") and retest.get("changed") and not retest.get("stale"))
+        status = str(
+            retest.get("status")
+            or (TouchStatus.OK.value if touch_verified else TouchStatus.HEAL_RETEST_FAILED.value)
+        )
+        steps.append({
+            "step": "touch_retest",
+            "ok": touch_verified,
+            "status": status,
+            "probe": pub_retest.get("probe"),
+            "changed": bool(pub_retest.get("changed")),
+            "diff_score": pub_retest.get("diff_score"),
+        })
+        if touch_verified:
+            touch_recovery_service.reset_failure_streak(udid)
+        elif not _from_ladder:
+            fg = cls.get_foreground_app(udid, caller_app=caller_app)
+            touch_recovery_service.write_diagnostic_log(
+                udid=udid,
+                app=fg,
+                diagnosis_status=status,
+                heal_before_retest={"hid_ok": hid_ok, "ble_ok": ble_ok},
+                heal_after_retest=pub_retest,
+                ladder_steps=steps,
+                recovered_at_step=None,
+                final_status=status,
+                needs_human=False,
+                manual_action=None,
+            )
+
         return {
-            "ok": bool(final_st.get("online") and final_st.get("ble_connected")),
+            "ok": bool(hid_ok and touch_verified),
+            "hid_ok": hid_ok,
+            "ble_ok": ble_ok,
+            "touch_verified": touch_verified,
+            "status": status,
             "steps": steps,
             "hid": final_st,
+            "retest": pub_retest,
         }
 
     @staticmethod
@@ -811,26 +926,57 @@ class IOSControlService:
         return {"text": text, "available": bool(text)}
 
     @staticmethod
-    def _stream_latest_jpeg(udid: str, max_age: float = 5.0):
+    def _stream_latest_frame_info(
+        udid: str, max_age: float = 5.0
+    ) -> Optional[Tuple[bytes, Optional[int], Optional[float]]]:
         session = state.streams.get(udid)
         if session is None:
             return None
+        info_getter = getattr(session, "latest_frame_info", None)
+        if callable(info_getter):
+            try:
+                info = info_getter(max_age=max_age)
+                if info is not None:
+                    return info[0], int(info[1]), float(info[2])
+                return None
+            except Exception:  # noqa: BLE001 — best-effort fallback
+                return None
         getter = getattr(session, "latest_jpeg", None)
         if not callable(getter):
             return None
         try:
-            return getter(max_age=max_age)
+            jpeg = getter(max_age=max_age)
+            if jpeg is None:
+                return None
+            seq = getattr(session, "frame_seq", None)
+            ts = getattr(session, "_latest_ts", None)
+            return jpeg, (int(seq) if seq is not None else None), (float(ts) if ts is not None else None)
         except Exception:  # noqa: BLE001 — best-effort fallback
             return None
+
+    @classmethod
+    def _stream_latest_jpeg(cls, udid: str, max_age: float = 5.0):
+        info = cls._stream_latest_frame_info(udid, max_age=max_age)
+        return info[0] if info is not None else None
 
     @classmethod
     def screenshot(cls, udid: str, as_base64: bool = True, *, prefer_stream: bool = False) -> dict:
         from utils.image_utils import to_jpeg
 
-        def _pack(jpeg: bytes, source: str) -> dict:
+        def _pack(
+            jpeg: bytes,
+            source: str,
+            frame_seq: Optional[int] = None,
+            frame_ts: Optional[float] = None,
+        ) -> dict:
             if as_base64:
                 return {"image": to_data_url(jpeg), "mime": "image/jpeg", "source": source}
-            return {"bytes": jpeg, "source": source}
+            res: Dict[str, Any] = {"bytes": jpeg, "source": source}
+            if frame_seq is not None:
+                res["frame_seq"] = frame_seq
+            if frame_ts is not None:
+                res["frame_ts"] = frame_ts
+            return res
 
         dev = state.get_device(udid)
         zero_wda = bool(
@@ -842,9 +988,9 @@ class IOSControlService:
         tried_stream = False
         if eff_prefer_stream:
             tried_stream = True
-            jpeg = cls._stream_latest_jpeg(udid)
-            if jpeg:
-                return _pack(jpeg, "stream")
+            info = cls._stream_latest_frame_info(udid)
+            if info:
+                return _pack(info[0], "stream", info[1], info[2])
             if zero_wda and udid not in state.streams:
                 # Lazily bring up AVFoundation stream so Zero-WDA agents get a live frame.
                 try:
@@ -853,9 +999,9 @@ class IOSControlService:
                     IOSStreamService(get_adapter().config).start_stream(udid, provider="avfoundation")
                     deadline = time.monotonic() + 3.5
                     while time.monotonic() < deadline:
-                        jpeg = cls._stream_latest_jpeg(udid)
-                        if jpeg:
-                            return _pack(jpeg, "stream")
+                        info = cls._stream_latest_frame_info(udid)
+                        if info:
+                            return _pack(info[0], "stream", info[1], info[2])
                         time.sleep(0.15)
                 except Exception as exc:  # noqa: BLE001 — fall through cleanly
                     _log.info("Zero-WDA auto-stream for %s failed: %s", udid[:8], exc)
@@ -871,20 +1017,320 @@ class IOSControlService:
             return _pack(to_jpeg(png), "wda")
         except Exception:
             if not tried_stream:
-                jpeg = cls._stream_latest_jpeg(udid)
-                if jpeg:
-                    return _pack(jpeg, "stream")
+                info = cls._stream_latest_frame_info(udid)
+                if info:
+                    return _pack(info[0], "stream", info[1], info[2])
             raise
 
-    @staticmethod
-    def launch_app(udid: str, bundle_id: str) -> dict:
-        get_adapter().controller(udid).launch_app(bundle_id)
-        return {"bundle_id": bundle_id}
+    # ── per-device foreground app cache ──────────────────────────────
+    @classmethod
+    def set_foreground_app(cls, udid: str, bundle_id: str) -> None:
+        bid = str(bundle_id or "").strip()
+        if not bid:
+            return
+        with cls._foreground_lock:
+            cls._foreground_apps[udid] = bid
+
+    @classmethod
+    def clear_foreground_app(cls, udid: str, bundle_id: Optional[str] = None) -> None:
+        with cls._foreground_lock:
+            if bundle_id is None:
+                cls._foreground_apps.pop(udid, None)
+                return
+            cur = cls._foreground_apps.get(udid)
+            if cur and cur == str(bundle_id).strip():
+                cls._foreground_apps.pop(udid, None)
+
+    @classmethod
+    def get_foreground_app(cls, udid: str, caller_app: Optional[str] = None) -> dict:
+        explicit = str(caller_app or "").strip()
+        if explicit:
+            cls.set_foreground_app(udid, explicit)
+            return {"bundle_id": explicit, "source": "caller"}
+
+        dev = state.get_device(udid)
+        if dev and getattr(dev, "local_wda_port", None):
+            try:
+                info = get_adapter().controller(udid).active_app_info()
+                if isinstance(info, dict):
+                    bid = str(
+                        info.get("bundleId")
+                        or info.get("bundle_id")
+                        or info.get("package")
+                        or ""
+                    ).strip()
+                    if bid:
+                        cls.set_foreground_app(udid, bid)
+                        return {"bundle_id": bid, "source": "wda"}
+            except Exception:  # noqa: BLE001 — fall through to cache
+                pass
+
+        with cls._foreground_lock:
+            cached = cls._foreground_apps.get(udid, "")
+        if cached:
+            return {"bundle_id": cached, "source": "cache"}
+        return {"bundle_id": "", "source": "unknown"}
 
     @staticmethod
-    def terminate_app(udid: str, bundle_id: str) -> dict:
-        get_adapter().controller(udid).terminate_app(bundle_id)
-        return {"bundle_id": bundle_id}
+    def _resolve_goios(udid: str):
+        """Return an available GoIOS instance for ``udid`` if configured, else None."""
+        from services.adapter_registry import AdapterRegistry
+
+        try:
+            adapter = get_adapter()
+        except Exception:  # noqa: BLE001
+            return None
+        target = adapter
+        if isinstance(adapter, AdapterRegistry):
+            try:
+                target = adapter.adapter_for(udid)
+            except Exception:  # noqa: BLE001
+                target = adapter
+        if getattr(target, "platform", "ios") == "android":
+            return None
+        if not getattr(target, "use_goios", True):
+            return None
+        goios = getattr(target, "goios", None)
+        if goios is None:
+            return None
+        try:
+            if not goios.is_available():
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+        return goios
+
+    @staticmethod
+    def _spotlight_query(bundle_id: str, app_name: Optional[str] = None) -> str:
+        if app_name and str(app_name).strip():
+            return str(app_name).strip()
+        bid = str(bundle_id or "").strip()
+        if "." in bid:
+            tail = bid.rsplit(".", 1)[-1].strip()
+            if tail:
+                return tail
+        return bid
+
+    @classmethod
+    def _hid_launch_fallback(
+        cls, udid: str, bundle_id: str, *, app_name: Optional[str] = None
+    ) -> Optional[dict]:
+        if not esp32_hid_registry.should_use_hid(udid) or esp32_hid_registry.get_client(udid) is None:
+            return None
+        query = cls._spotlight_query(bundle_id, app_name=app_name)
+        try:
+            try:
+                cls.hid_combo(udid, ["cmd"], "h", hold_ms=40)
+            except Exception:  # noqa: BLE001
+                cls.key(udid, "home")
+            time.sleep(0.25)
+            try:
+                cls.key(udid, "spotlight")
+            except Exception:  # noqa: BLE001
+                cls.hid_combo(udid, ["cmd"], "space", hold_ms=40)
+            time.sleep(0.25)
+            if query:
+                cls.input_text(udid, {"text": query})
+                time.sleep(0.2)
+                cls.key(udid, "enter")
+            cls.set_foreground_app(udid, bundle_id)
+            return {"bundle_id": bundle_id, "method": "hid_fallback", "query": query}
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("HID Spotlight launch fallback failed for %s (%s): %s", udid[:8], bundle_id, exc)
+            return None
+
+    @classmethod
+    def _hid_terminate_fallback(cls, udid: str, bundle_id: str) -> Optional[dict]:
+        if not esp32_hid_registry.should_use_hid(udid) or esp32_hid_registry.get_client(udid) is None:
+            return None
+        try:
+            try:
+                cls.hid_combo(udid, ["cmd"], "h", hold_ms=40)
+            except Exception:  # noqa: BLE001
+                cls.key(udid, "home")
+            cls.clear_foreground_app(udid, bundle_id)
+            return {"bundle_id": bundle_id, "method": "hid_fallback", "backgrounded": True}
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("HID home fallback for close_app failed for %s (%s): %s", udid[:8], bundle_id, exc)
+            return None
+
+    @classmethod
+    def launch_app(
+        cls,
+        udid: str,
+        bundle_id: str,
+        *,
+        kill_existing: bool = False,
+        app_name: Optional[str] = None,
+    ) -> dict:
+        dev = state.get_device(udid)
+        is_android = bool(dev and getattr(dev, "platform", "") == "android")
+        has_wda = bool(dev and getattr(dev, "local_wda_port", None))
+        is_zero_wda = bool((not has_wda) and (not is_android) and esp32_hid_registry.is_configured(udid))
+
+        if is_android or has_wda:
+            get_adapter().controller(udid).launch_app(bundle_id)
+            cls.set_foreground_app(udid, bundle_id)
+            return {"bundle_id": bundle_id, "method": "adb" if is_android else "wda"}
+
+        orig_err: Optional[AppError] = None
+        if not is_zero_wda:
+            try:
+                get_adapter().controller(udid).launch_app(bundle_id)
+                cls.set_foreground_app(udid, bundle_id)
+                return {"bundle_id": bundle_id, "method": "wda"}
+            except AppError as exc:
+                if exc.code != ErrorCode.WDA_NOT_RUNNING:
+                    raise
+                orig_err = exc
+
+        goios = cls._resolve_goios(udid)
+        goios_err = ""
+        if goios is not None:
+            ok, msg = goios.launch_app(udid, bundle_id, kill_existing=kill_existing)
+            if ok:
+                cls.set_foreground_app(udid, bundle_id)
+                return {
+                    "bundle_id": bundle_id,
+                    "method": "go_ios_kill_existing" if kill_existing else "go_ios",
+                }
+            goios_err = msg
+
+        hid_res = cls._hid_launch_fallback(udid, bundle_id, app_name=app_name)
+        if hid_res is not None:
+            return hid_res
+
+        if orig_err is not None:
+            raise orig_err
+        if goios_err:
+            raise AppError(
+                ErrorCode.INTERNAL_ERROR,
+                f"Failed to launch {bundle_id} via go-ios: {goios_err}",
+                {"bundle_id": bundle_id, "detail": goios_err},
+            )
+        raise AppError(
+            ErrorCode.WDA_NOT_RUNNING,
+            f"Device {udid} is not connected (no WDA port and no go-ios/HID launch route).",
+        )
+
+    @classmethod
+    def terminate_app(cls, udid: str, bundle_id: str) -> dict:
+        dev = state.get_device(udid)
+        is_android = bool(dev and getattr(dev, "platform", "") == "android")
+        has_wda = bool(dev and getattr(dev, "local_wda_port", None))
+        is_zero_wda = bool((not has_wda) and (not is_android) and esp32_hid_registry.is_configured(udid))
+
+        if is_android or has_wda:
+            get_adapter().controller(udid).terminate_app(bundle_id)
+            cls.clear_foreground_app(udid, bundle_id)
+            return {"bundle_id": bundle_id, "method": "adb" if is_android else "wda"}
+
+        orig_err: Optional[AppError] = None
+        if not is_zero_wda:
+            try:
+                get_adapter().controller(udid).terminate_app(bundle_id)
+                cls.clear_foreground_app(udid, bundle_id)
+                return {"bundle_id": bundle_id, "method": "wda"}
+            except AppError as exc:
+                if exc.code != ErrorCode.WDA_NOT_RUNNING:
+                    raise
+                orig_err = exc
+
+        goios = cls._resolve_goios(udid)
+        goios_err = ""
+        if goios is not None:
+            ok, msg = goios.kill_app(udid, bundle_id)
+            if ok:
+                cls.clear_foreground_app(udid, bundle_id)
+                return {"bundle_id": bundle_id, "method": "go_ios"}
+            goios_err = msg
+
+        hid_res = cls._hid_terminate_fallback(udid, bundle_id)
+        if hid_res is not None:
+            return hid_res
+
+        if orig_err is not None:
+            raise orig_err
+        if goios_err:
+            raise AppError(
+                ErrorCode.INTERNAL_ERROR,
+                f"Failed to terminate {bundle_id} via go-ios: {goios_err}",
+                {"bundle_id": bundle_id, "detail": goios_err},
+            )
+        raise AppError(
+            ErrorCode.WDA_NOT_RUNNING,
+            f"Device {udid} is not connected (no WDA port and no go-ios/HID terminate route).",
+        )
+
+    @classmethod
+    def restart_app(
+        cls,
+        udid: str,
+        bundle_id: str,
+        *,
+        app_name: Optional[str] = None,
+    ) -> dict:
+        """Restart an app cleanly across WDA, Android, Zero-WDA go-ios, and HID fallback."""
+        dev = state.get_device(udid)
+        is_android = bool(dev and getattr(dev, "platform", "") == "android")
+        has_wda = bool(dev and getattr(dev, "local_wda_port", None))
+
+        if is_android or has_wda:
+            ctrl = get_adapter().controller(udid)
+            try:
+                ctrl.terminate_app(bundle_id)
+            except Exception:  # noqa: BLE001 — app may already be stopped
+                pass
+            time.sleep(0.25)
+            ctrl.launch_app(bundle_id)
+            cls.set_foreground_app(udid, bundle_id)
+            return {
+                "bundle_id": bundle_id,
+                "method": "adb" if is_android else "wda",
+                "restarted": True,
+            }
+
+        goios = cls._resolve_goios(udid)
+        goios_err = ""
+        if goios is not None:
+            ok, msg = goios.launch_app(udid, bundle_id, kill_existing=True)
+            if ok:
+                cls.set_foreground_app(udid, bundle_id)
+                return {
+                    "bundle_id": bundle_id,
+                    "method": "go_ios_kill_existing",
+                    "restarted": True,
+                }
+            # Fallback: explicit kill + launch
+            try:
+                goios.kill_app(udid, bundle_id)
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.25)
+            ok2, msg2 = goios.launch_app(udid, bundle_id, kill_existing=False)
+            if ok2:
+                cls.set_foreground_app(udid, bundle_id)
+                return {
+                    "bundle_id": bundle_id,
+                    "method": "go_ios_kill_launch",
+                    "restarted": True,
+                }
+            goios_err = msg2 or msg
+
+        hid_res = cls._hid_launch_fallback(udid, bundle_id, app_name=app_name)
+        if hid_res is not None:
+            return {**hid_res, "restarted": True}
+
+        if goios_err:
+            raise AppError(
+                ErrorCode.INTERNAL_ERROR,
+                f"Failed to restart {bundle_id} via go-ios: {goios_err}",
+                {"bundle_id": bundle_id, "detail": goios_err},
+            )
+        raise AppError(
+            ErrorCode.WDA_NOT_RUNNING,
+            f"Device {udid} is not connected (no WDA port and no go-ios/HID restart route).",
+        )
 
 
 ios_control_service = IOSControlService()
