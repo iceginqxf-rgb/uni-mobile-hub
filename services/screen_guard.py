@@ -63,10 +63,6 @@ LOCK_STRONG_PHRASES: Tuple[str, ...] = (
     "输入iphone密码",
     "输入 ipad 密码",
     "输入ipad密码",
-    "面容 id",
-    "面容id",
-    "触控 id",
-    "触控id",
     "iphone 已停用",
     "iphone 不可用",
     "安全锁定",
@@ -79,8 +75,7 @@ LOCK_STRONG_PHRASES: Tuple[str, ...] = (
     "輸入 iphone 密碼",
     "輸入iphone密碼",
     "輸入 ipad 密碼",
-    "face id",
-    "touch id",
+    "輸入ipad密碼",
     # English
     "swipe up to open",
     "swipe up to unlock",
@@ -93,6 +88,18 @@ LOCK_STRONG_PHRASES: Tuple[str, ...] = (
     "enter ipad passcode",
     "iphone unavailable",
     "security lockout",
+)
+
+# Auxiliary biometric lock cues: alone they appear in unlocked iOS Settings
+# ("面容 ID 与密码") and normal apps, so they only indicate lock screen when
+# paired with another lock-screen layout/unlock cue (large top clock, keypad, etc.).
+LOCK_AUX_PHRASES: Tuple[str, ...] = (
+    "面容 id",
+    "面容id",
+    "触控 id",
+    "触控id",
+    "face id",
+    "touch id",
 )
 
 # Standalone lock/passcode action labels (matched as exact/short labels so
@@ -146,34 +153,97 @@ _KEYPAD_DIGIT_RE = re.compile(r"^\s*([0-9])(?:\s+[a-z]{3,4})?\s*$", re.IGNORECAS
 AUTH_HIGH_RISK_KEYWORDS: Tuple[str, ...] = (
     "输入密码以在今晚更新",
     "今晚更新",
+    "输入 iphone 密码",
+    "输入iphone密码",
+    "输入 ipad 密码",
+    "输入ipad密码",
+    "输入锁屏密码",
     "输入 apple id 密码",
     "输入apple id密码",
     "apple id 验证",
     "apple id验证",
     "验证 apple id",
     "验证apple id",
-    "输入密码",
     "双重认证",
     "信任此电脑",
     # Traditional Chinese
     "輸入密碼以在今晚更新",
+    "輸入 iphone 密碼",
+    "輸入iphone密碼",
+    "輸入 ipad 密碼",
+    "輸入ipad密碼",
+    "輸入鎖屏密碼",
     "輸入 apple id 密碼",
     "輸入apple id密碼",
     "apple id 驗證",
     "apple id驗證",
     "驗證 apple id",
     "驗證apple id",
-    "輸入密碼",
     "雙重認證",
     "信任此電腦",
     # English
+    "update tonight",
+    "install tonight",
     "apple id password",
     "verification required",
     "enter passcode",
-    "enter password",
     "trust this computer",
     "sign in to icloud",
     "two-factor authentication",
+)
+
+# Bare password phrases that also appear in ordinary app login/payment forms.
+# Only trigger system_popup ("auth") when corroborated by system context
+# (system/update/Apple keywords, dimmed centered modal card, or iOS alert buttons).
+GENERIC_PASSWORD_KEYWORDS: Tuple[str, ...] = (
+    "输入密码",
+    "輸入密碼",
+    "enter password",
+)
+
+SYSTEM_POPUP_CONTEXT_CJK: Tuple[str, ...] = (
+    "软件更新",
+    "系统更新",
+    "軟體更新",
+    "系統更新",
+    "现在更新",
+    "立即安装",
+    "下载并安装",
+    "現在更新",
+    "立即安裝",
+    "下載並安裝",
+    "今晚更新",
+    "锁屏",
+    "鎖屏",
+    "苹果",
+    "蘋果",
+)
+
+SYSTEM_POPUP_CONTEXT_ASCII_RE = re.compile(
+    r"\b(?:apple|icloud|iphone|ipad|ios|beta|software\s+update|system\s+update|"
+    r"update\s+now|install\s+now|update\s+tonight|install\s+tonight|app\s+store|itunes|passcode)\b",
+    re.IGNORECASE,
+)
+
+SYSTEM_ALERT_BUTTON_PAIRS: Tuple[Tuple[str, str], ...] = (
+    ("取消", "好"),
+    ("取消", "继续"),
+    ("取消", "繼續"),
+    ("取消", "更新"),
+    ("稍后", "好"),
+    ("稍后", "继续"),
+    ("稍後", "好"),
+    ("稍後", "繼續"),
+    ("稍后提醒", "好"),
+    ("以后", "好"),
+    ("不信任", "信任"),
+    ("cancel", "ok"),
+    ("cancel", "continue"),
+    ("cancel", "update"),
+    ("later", "continue"),
+    ("not now", "ok"),
+    ("not now", "continue"),
+    ("don't trust", "trust"),
 )
 
 # Extra credential/security guard tokens checked before allowing any safe defer.
@@ -193,6 +263,8 @@ CREDENTIAL_GUARD_TOKENS: Tuple[str, ...] = (
     "信任此電腦",
     "trust this computer",
     "今晚更新",
+    "update tonight",
+    "install tonight",
 )
 
 # Pure software/system update prompt keywords.
@@ -218,7 +290,6 @@ UPDATE_POPUP_KEYWORDS: Tuple[str, ...] = (
     "update available",
     "update now",
     "install now",
-    "update tonight",
     "download and install",
 )
 
@@ -265,6 +336,7 @@ FORBIDDEN_BUTTON_WORDS: Tuple[str, ...] = (
     "update now",
     "install now",
     "update tonight",
+    "install tonight",
     "download and install",
     "install",
     "update",
@@ -504,6 +576,8 @@ def classify_lock_screen(
     matched_keywords: List[str] = []
 
     strong_hit = False
+    aux_hit = False
+    aux_keywords: List[str] = []
     keypad_companion_hit = False
     companion_labels: List[str] = []
 
@@ -516,6 +590,11 @@ def classify_lock_screen(
                 strong_hit = True
                 matched_keywords.append(item["text"])
                 signals.append(f"strong_phrase:{phrase}")
+        for phrase in LOCK_AUX_PHRASES:
+            if phrase in nt:
+                aux_hit = True
+                aux_keywords.append(item["text"])
+                signals.append(f"aux_phrase:{phrase}")
         if nt in LOCK_EXACT_STRONG_LABELS:
             strong_hit = True
             matched_keywords.append(item["text"])
@@ -537,12 +616,18 @@ def classify_lock_screen(
 
     clock_plus_layout = bool(clock_item is not None and (date_item is not None or keypad["present"]))
     keypad_plus_cue = bool(keypad["present"] and keypad_companion_hit)
+    # Biometric labels ("Face ID" / "面容 ID" / "Touch ID" / "触控 ID") only indicate
+    # a lock screen when accompanied by lock-screen layout cues (large top clock or
+    # passcode keypad), avoiding false positives on unlocked Settings or app prompts.
+    aux_plus_lock_context = bool(aux_hit and (clock_item is not None or keypad["present"]))
+    if aux_plus_lock_context:
+        matched_keywords.extend(aux_keywords)
     if keypad_plus_cue:
         for lbl in companion_labels:
             matched_keywords.append(lbl)
             signals.append(f"keypad_cue:{_norm_text(lbl)}")
 
-    if not (strong_hit or clock_plus_layout or keypad_plus_cue):
+    if not (strong_hit or clock_plus_layout or keypad_plus_cue or aux_plus_lock_context):
         return None
 
     return {
@@ -629,6 +714,7 @@ def classify_system_popup(
     auth_matches: List[str] = []
     update_matches: List[str] = []
     credential_signals: List[str] = []
+    generic_pw_matches: List[str] = []
 
     for kw in AUTH_HIGH_RISK_KEYWORDS:
         if kw in norm_full:
@@ -639,14 +725,37 @@ def classify_system_popup(
     for tok in CREDENTIAL_GUARD_TOKENS:
         if tok in norm_full:
             credential_signals.append(tok)
+    for kw in GENERIC_PASSWORD_KEYWORDS:
+        if kw in norm_full:
+            generic_pw_matches.append(kw)
+
+    visual_style = analyze_popup_visual_style(image_bytes)
+    buttons = _extract_popup_buttons(items)
+
+    # Generic password prompts ("输入密码" / "輸入密碼" / "enter password") require
+    # corroborating system-popup context so ordinary app login/payment forms are not
+    # false-blocked.
+    if generic_pw_matches and not auth_matches:
+        has_system_kw = (
+            bool(update_matches)
+            or any(tok in norm_full for tok in SYSTEM_POPUP_CONTEXT_CJK)
+            or bool(SYSTEM_POPUP_CONTEXT_ASCII_RE.search(norm_full))
+        )
+        has_modal_visual = bool(
+            visual_style.get("centered_card") and visual_style.get("dim_background")
+        )
+        norm_labels = {_norm_text(i["text"]) for i in items if len(i["text"]) <= 18}
+        has_alert_buttons = any(
+            a in norm_labels and b in norm_labels for a, b in SYSTEM_ALERT_BUTTON_PAIRS
+        )
+        if has_system_kw or has_modal_visual or has_alert_buttons:
+            auth_matches.extend(generic_pw_matches)
 
     if not auth_matches and not update_matches:
         return None
 
     category = "auth" if (auth_matches or credential_signals) else "update"
     matched_keywords = _dedupe_preserve(auth_matches + update_matches)
-    visual_style = analyze_popup_visual_style(image_bytes)
-    buttons = _extract_popup_buttons(items)
 
     return {
         "category": category,
@@ -994,11 +1103,11 @@ class ScreenGuardService:
                 "full_text": "",
                 "elapsed_ms": int(round((time.monotonic() - t0) * 1000)),
             }
-        if not ocr_service._BIN_PATH.exists():
+        if not ocr_service._BIN_PATH.exists() and not ocr_service._SWIFT_SRC.exists():
             return {
                 "available": False,
                 "reason": "ocr_binary_missing",
-                "error": f"Apple Vision OCR binary not built: {ocr_service._BIN_PATH}",
+                "error": f"Apple Vision OCR binary and source missing: {ocr_service._BIN_PATH}",
                 "items": [],
                 "full_text": "",
                 "elapsed_ms": int(round((time.monotonic() - t0) * 1000)),

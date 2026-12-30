@@ -393,6 +393,16 @@ def test_credential_and_auth_popups_hard_stop_even_when_allow_dismiss_enabled(
             _item("今晚更新", cx=0.5, cy=0.52, w=0.28, h=0.04),
             _item("稍后", cx=0.5, cy=0.61, w=0.20, h=0.04, confidence=0.99),
         ],
+        [
+            _item("Software Update", cx=0.5, cy=0.38, w=0.40, h=0.04),
+            _item("Update Tonight", cx=0.5, cy=0.52, w=0.36, h=0.04),
+            _item("Remind Me Later", cx=0.5, cy=0.61, w=0.42, h=0.04, confidence=0.99),
+        ],
+        [
+            _item("Software Update", cx=0.5, cy=0.38, w=0.40, h=0.04),
+            _item("Install Tonight", cx=0.5, cy=0.52, w=0.36, h=0.04),
+            _item("Not Now", cx=0.5, cy=0.61, w=0.26, h=0.04, confidence=0.99),
+        ],
     ]
 
     for items in auth_cases:
@@ -855,10 +865,11 @@ def test_non_macos_and_ocr_unavailable_degradation_and_fail_closed(
         assert res_env["guard_status"] == "ocr_unavailable"
         monkeypatch.delenv("AGENT_PRECHECK_FAIL_CLOSED", raising=False)
 
-    # Simulate macOS where OCR binary is missing
+    # Simulate macOS where BOTH OCR binary and Swift source are missing
     with (
         patch("services.screen_guard.sys.platform", "darwin"),
         patch.object(ocr_service, "_BIN_PATH", Path("/nonexistent/mac_vision_ocr")),
+        patch.object(ocr_service, "_SWIFT_SRC", Path("/nonexistent/mac_vision_ocr.swift")),
     ):
         res_nobin = precheck_frame(frame, udid="mac-nobin")
         assert res_nobin["ok"] is True
@@ -1055,3 +1066,153 @@ def test_readonly_find_not_blocked_and_batch_tap_text_blocked_on_popup(
             state.devices.pop(udid, None)
         else:
             state.devices[udid] = prev_dev
+
+
+# ── 9. Regression tests for review fixes (on-demand OCR, anti-false-positive, EN parity) ──
+def test_macos_missing_binary_with_swift_src_invokes_run_ocr_for_on_demand_compile(
+    _isolate_guard_and_recovery, tmp_path
+):
+    frame = _make_modal_popup_jpeg()
+    missing_bin = tmp_path / "missing_mac_vision_ocr"
+    fake_swift_src = tmp_path / "mac_vision_ocr.swift"
+    fake_swift_src.write_text("// stub swift source\n", encoding="utf-8")
+
+    # 1) When binary is missing but Swift source exists on macOS, screen_guard
+    #    must delegate to ocr_service.run_ocr() so _ensure_binary() compiles on demand.
+    with (
+        patch("services.screen_guard.sys.platform", "darwin"),
+        patch.object(ocr_service, "_BIN_PATH", missing_bin),
+        patch.object(ocr_service, "_SWIFT_SRC", fake_swift_src),
+        patch(
+            "services.screen_guard.ocr_service.run_ocr",
+            return_value=_ocr_payload([
+                _item("软件更新", cx=0.5, cy=0.39, w=0.28, h=0.04),
+                _item("稍后", cx=0.5, cy=0.61, w=0.18, h=0.04, confidence=0.95),
+            ]),
+        ) as mock_run_ocr,
+    ):
+        res = precheck_frame(frame, udid="mac-ondemand-1", artifact_dir=_isolate_guard_and_recovery)
+        mock_run_ocr.assert_called_once()
+        assert res["status"] == "system_popup"
+        assert res["blocked"] is True
+
+    # 2) If on-demand compilation fails (e.g. swiftc missing), run_ocr raises
+    #    AppError and screen_guard degrades to ocr_unavailable (or hard-stops if fail_closed).
+    with (
+        patch("services.screen_guard.sys.platform", "darwin"),
+        patch.object(ocr_service, "_BIN_PATH", missing_bin),
+        patch.object(ocr_service, "_SWIFT_SRC", fake_swift_src),
+        patch(
+            "services.screen_guard.ocr_service.run_ocr",
+            side_effect=AppError(ErrorCode.INTERNAL_ERROR, "swiftc not found"),
+        ) as mock_run_ocr_fail,
+    ):
+        res_open = precheck_frame(frame, udid="mac-ondemand-fail")
+        res_closed = precheck_frame(frame, udid="mac-ondemand-fail", fail_closed=True)
+        assert mock_run_ocr_fail.call_count == 2
+        assert res_open["ok"] is True
+        assert res_open["guard_status"] == "ocr_unavailable"
+        assert res_open["blocked"] is False
+        assert res_closed["ok"] is False
+        assert res_closed["guard_status"] == "ocr_unavailable"
+        assert res_closed["blocked"] is True
+
+
+def test_unlocked_ios_settings_face_id_and_app_login_not_false_positive(
+    _isolate_guard_and_recovery,
+):
+    normal_frame = _make_jpeg(bg=(242, 242, 247))
+    modal_frame = _make_modal_popup_jpeg()
+
+    # 1) Unlocked iOS Settings -> "面容 ID 与密码" must NOT be classified as locked or popup
+    settings_face_id_items = [
+        _item("9:41", cx=0.10, cy=0.02, w=0.08, h=0.018),
+        _item("设置", cx=0.12, cy=0.07, w=0.12, h=0.03),
+        _item("面容 ID 与密码", cx=0.50, cy=0.07, w=0.42, h=0.035),
+        _item("将面容 ID 用于", cx=0.25, cy=0.16, w=0.36, h=0.025),
+        _item("iPhone 解锁", cx=0.24, cy=0.22, w=0.30, h=0.03),
+        _item("更改密码", cx=0.22, cy=0.52, w=0.24, h=0.03),
+        _item("关闭密码", cx=0.22, cy=0.60, w=0.24, h=0.03),
+    ]
+    assert classify_lock_screen(settings_face_id_items) is None
+    assert classify_system_popup(settings_face_id_items, image_bytes=normal_frame) is None
+
+    # 2) Unlocked normal app referencing Face ID / Touch ID without lock-screen layout -> NOT locked
+    app_biometric_items = [
+        _item("9:41", cx=0.10, cy=0.02, w=0.08, h=0.018),
+        _item("我的账户", cx=0.50, cy=0.08, w=0.24, h=0.03),
+        _item("开启 Face ID 快捷登录", cx=0.42, cy=0.30, w=0.52, h=0.03),
+        _item("开启触控 ID 支付", cx=0.42, cy=0.38, w=0.46, h=0.03),
+    ]
+    assert classify_lock_screen(app_biometric_items) is None
+
+    # 3) Real lock screen with large centered top clock + "面容 ID" -> STILL detected as locked
+    real_lock_face_id_items = [
+        _item("09:41", cx=0.50, cy=0.22, w=0.35, h=0.09),
+        _item("面容 ID", cx=0.50, cy=0.52, w=0.24, h=0.035),
+    ]
+    lock_hit = classify_lock_screen(real_lock_face_id_items)
+    assert lock_hit is not None
+    assert lock_hit["locked"] is True
+
+    # 4) Ordinary app login/payment forms with "请输入密码" / "Enter password" -> NOT system_popup
+    app_login_cn = [
+        _item("9:41", cx=0.10, cy=0.02, w=0.08, h=0.018),
+        _item("账号登录", cx=0.50, cy=0.14, w=0.28, h=0.04),
+        _item("请输入手机号", cx=0.45, cy=0.28, w=0.44, h=0.035),
+        _item("请输入密码", cx=0.45, cy=0.38, w=0.40, h=0.035),
+        _item("登录", cx=0.50, cy=0.52, w=0.60, h=0.05),
+        _item("忘记密码", cx=0.72, cy=0.60, w=0.22, h=0.03),
+    ]
+    app_login_en = [
+        _item("9:41", cx=0.10, cy=0.02, w=0.08, h=0.018),
+        _item("Welcome Back", cx=0.50, cy=0.15, w=0.42, h=0.04),
+        _item("Email address", cx=0.45, cy=0.30, w=0.44, h=0.035),
+        _item("Enter password", cx=0.45, cy=0.40, w=0.44, h=0.035),
+        _item("Sign In", cx=0.50, cy=0.54, w=0.60, h=0.05),
+    ]
+    assert classify_system_popup(app_login_cn, image_bytes=normal_frame) is None
+    assert classify_system_popup(app_login_en, image_bytes=normal_frame) is None
+
+    # 5) "输入密码" WITH dimmed centered modal popup visual style -> MUST hard-stop as auth
+    modal_pw_items = [
+        _item("输入密码", cx=0.50, cy=0.42, w=0.30, h=0.04),
+        _item("请确认以继续操作", cx=0.50, cy=0.49, w=0.48, h=0.035),
+        _item("取消", cx=0.35, cy=0.60, w=0.18, h=0.04),
+    ]
+    modal_hit = classify_system_popup(modal_pw_items, image_bytes=modal_frame)
+    assert modal_hit is not None
+    assert modal_hit["category"] == "auth"
+
+    res_modal = guard_before_touch(
+        "ios-modal-pw",
+        modal_frame,
+        tap_fn=MagicMock(),
+        ocr_fn=lambda _b, **_kw: _ocr_payload(modal_pw_items),
+        allow_dismiss_update_popup=True,
+        artifact_dir=_isolate_guard_and_recovery,
+    )
+    assert res_modal["ok"] is False
+    assert res_modal["status"] == TouchStatus.SYSTEM_POPUP.value
+    assert res_modal["hard_stop"] is True
+    assert res_modal["popup"]["category"] == "auth"
+
+    # 6) "输入密码" WITH system update context (even on plain frame) -> MUST hard-stop as auth
+    sys_ctx_pw_items = [
+        _item("软件更新", cx=0.50, cy=0.38, w=0.30, h=0.04),
+        _item("请输入密码以继续", cx=0.50, cy=0.46, w=0.48, h=0.035),
+        _item("稍后", cx=0.50, cy=0.60, w=0.18, h=0.04, confidence=0.98),
+    ]
+    sys_hit = classify_system_popup(sys_ctx_pw_items, image_bytes=normal_frame)
+    assert sys_hit is not None
+    assert sys_hit["category"] == "auth"
+
+    # 7) "Enter password" WITH iOS system alert button pair ("Cancel" + "OK") -> MUST hard-stop as auth
+    alert_btn_pw_items = [
+        _item("Enter password", cx=0.50, cy=0.42, w=0.40, h=0.04),
+        _item("Cancel", cx=0.34, cy=0.60, w=0.20, h=0.04),
+        _item("OK", cx=0.66, cy=0.60, w=0.16, h=0.04),
+    ]
+    alert_hit = classify_system_popup(alert_btn_pw_items, image_bytes=normal_frame)
+    assert alert_hit is not None
+    assert alert_hit["category"] == "auth"
