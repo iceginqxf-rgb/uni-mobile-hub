@@ -35,12 +35,18 @@ class EncodedStreamSession:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._frames = 0
+        self._frame_seq = 0
         self._frame_lock = threading.Lock()
         self._codec: str = ""
         self._description: Optional[bytes] = None
         self._gop: list[bytes] = []
         self._latest_ts: float = 0.0
         self._frame_size: tuple[int, int] = (0, 0)
+
+    @property
+    def frame_seq(self) -> int:
+        with self._frame_lock:
+            return self._frame_seq
 
     @property
     def frame_size(self) -> tuple[int, int]:
@@ -166,6 +172,7 @@ class EncodedStreamSession:
                     elif self._gop and len(self._gop) < 120:
                         self._gop.append(au)
                     self._latest_ts = time.monotonic()
+                    self._frame_seq += 1
                 if need_size_probe and packet.keyframe and packet.description:
                     need_size_probe = False
                     self._probe_frame_size(packet.codec, packet.description, au)
@@ -196,13 +203,14 @@ class EncodedStreamSession:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2)
 
-    def latest_jpeg(self, max_age: float = 5.0) -> Optional[bytes]:
-        """Decode the latest cached GOP frame to JPEG bytes (best-effort)."""
+    def latest_frame_info(self, max_age: float = 5.0) -> Optional[tuple[bytes, int, float]]:
+        """Decode the latest cached GOP frame and return ``(jpeg, frame_seq, ts)``."""
         with self._frame_lock:
             codec = self._codec
             description = self._description
             gop = list(self._gop)
             ts = self._latest_ts
+            seq = self._frame_seq
         if not gop or not description or (time.monotonic() - ts) > max_age:
             return None
         try:
@@ -227,10 +235,15 @@ class EncodedStreamSession:
             img = last_frame.to_image()
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=85)
-            return buf.getvalue()
+            return (buf.getvalue(), seq, ts)
         except Exception as exc:  # noqa: BLE001 — fallback best-effort
             _log.debug("latest_jpeg decode failed for %s: %s", self.udid[:8], exc)
             return None
+
+    def latest_jpeg(self, max_age: float = 5.0) -> Optional[bytes]:
+        """Decode the latest cached GOP frame to JPEG bytes (best-effort)."""
+        info = self.latest_frame_info(max_age=max_age)
+        return info[0] if info is not None else None
 
     def status(self) -> dict:
         alive = self._thread is not None and self._thread.is_alive()

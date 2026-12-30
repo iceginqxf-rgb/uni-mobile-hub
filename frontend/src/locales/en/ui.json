@@ -276,8 +276,10 @@
     "healBtn": "Heal",
     "healing": "Healing…",
     "healTooltip": "Hands-free self-heal: release stuck touches + refresh Zoom gate + graceful BLE reconnect",
-    "healOk": "HID self-heal complete; Bluetooth reconnected",
-    "healWarn": "Self-heal ran, but Bluetooth is not reconnected yet"
+    "healOk": "HID self-heal complete; Bluetooth reconnected and touch verified",
+    "healWarn": "Self-heal ran, but Bluetooth is not reconnected yet",
+    "healRetestFailed": "Bluetooth reconnected, but touch retest saw no screen change (app may be stuck or toggle Bluetooth)",
+    "healStreamStale": "Bluetooth reconnected, but live stream frame is stale; touch could not be verified"
   },
   "automation": {
     "title": "Automation",

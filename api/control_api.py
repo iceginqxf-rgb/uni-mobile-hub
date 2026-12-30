@@ -166,11 +166,16 @@ def hid_orientation(udid: str):
 def hid_heal(udid: str):
     state.touch(udid)
     body = _body()
-    return _svc.hid_heal(
-        udid,
-        full=bool(body.get("full", True)),
-        refresh_zoom=bool(body.get("refresh_zoom", True)),
-    )
+    kwargs = {
+        "full": bool(body.get("full", True)),
+        "refresh_zoom": bool(body.get("refresh_zoom", True)),
+        "verify_touch": bool(body.get("verify_touch", True)),
+    }
+    if body.get("retest_point") is not None:
+        kwargs["retest_point"] = body.get("retest_point")
+    if body.get("probe_mode") is not None:
+        kwargs["probe_mode"] = str(body.get("probe_mode"))
+    return _svc.hid_heal(udid, **kwargs)
 
 
 @bp.post("/<udid>/hid/unlock")

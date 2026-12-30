@@ -13,6 +13,7 @@ from app import create_app
 from services.device_models import MobileDevice
 from services.ios_control_service import ios_control_service
 from services.runtime_state import state
+from services.screen_guard import screen_guard
 
 
 class _FakeAdapter:
@@ -45,6 +46,8 @@ class _FakeAdapter:
 class TestAgentApi(unittest.TestCase):
     def setUp(self):
         self._prev_devices = dict(state.devices)
+        self._prev_guard_ocr = screen_guard.get_ocr_fn()
+        screen_guard.set_ocr_fn(lambda _b, **_kw: {"items": [], "full_text": "", "count": 0})
         state.devices.clear()
         self.and_udid = "AND-PIXEL-1"
         self.ios_udid = "IOS-PHONE-1"
@@ -67,6 +70,7 @@ class TestAgentApi(unittest.TestCase):
         self.fake = _FakeAdapter({self.and_udid: self.c_and, self.ios_udid: self.c_ios})
 
     def tearDown(self):
+        screen_guard.set_ocr_fn(self._prev_guard_ocr)
         state.devices.clear()
         state.devices.update(self._prev_devices)
 
@@ -396,6 +400,8 @@ class TestAgentApi(unittest.TestCase):
             )
             self.assertEqual(r_tc.status_code, 200, r_tc.get_json())
             tc_data = r_tc.get_json()["data"]
+            self.assertEqual(tc_data["status"], "ok")
+            self.assertEqual(tc_data["consecutive_unchanged"], 0)
             self.assertTrue(tc_data["changed"])
             self.assertGreater(tc_data["changed_pct"], 5.0)
             self.assertGreater(tc_data["local_changed_pct"], 10.0)
