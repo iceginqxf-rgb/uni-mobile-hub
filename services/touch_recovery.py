@@ -151,6 +151,10 @@ class TouchRecoveryService:
         with self._lock:
             self._screen_guard_hook = hook
 
+    def register_screen_guard_hook(self, hook: Optional[ScreenGuardHook]) -> None:
+        """Alias for ``set_screen_guard_hook`` used by TASK-2 screen guard integration."""
+        self.set_screen_guard_hook(hook)
+
     def get_screen_guard_hook(self) -> Optional[ScreenGuardHook]:
         with self._lock:
             return self._screen_guard_hook
@@ -163,8 +167,10 @@ class TouchRecoveryService:
     ) -> Optional[Dict[str, Any]]:
         """Invoke the registered TASK-2 precheck hook before any touch action.
 
-        Returns ``None`` to allow touching, or a normalized blocking dict
-        (``ok=False, blocked=True, changed=False, status=...``) to halt immediately.
+        Returns ``None`` to allow touching, a normalized ``update_popup_dismissed``
+        result when a pure update prompt was safely deferred, or a normalized
+        blocking dict (``ok=False, blocked=True, changed=False, status=...``)
+        to halt immediately.
         """
         hook = self.get_screen_guard_hook()
         if hook is None:
@@ -179,10 +185,23 @@ class TouchRecoveryService:
         if not res:
             return None
         status = str(res.get("status") or TouchStatus.SYSTEM_POPUP.value)
+        if res.get("blocked") is False:
+            if status == TouchStatus.UPDATE_POPUP_DISMISSED.value:
+                return {
+                    **res,
+                    "ok": True,
+                    "blocked": False,
+                    "hard_stop": False,
+                    "changed": bool(res.get("changed", True)),
+                    "status": TouchStatus.UPDATE_POPUP_DISMISSED.value,
+                }
+            return None
         return {
             **res,
             "ok": False,
             "blocked": True,
+            "hard_stop": bool(res.get("hard_stop", True)),
+            "tap_executed": False,
             "changed": False,
             "status": status,
         }
@@ -357,7 +376,14 @@ class TouchRecoveryService:
                 "error": str(exc),
             }
 
-        guard = self.run_screen_guard(udid, before["bytes"], stage=stage)
+        guard = self.run_screen_guard(
+            udid,
+            before["bytes"],
+            stage=stage,
+            source=str(before.get("source") or "unknown"),
+            prefer_stream=use_stream,
+            allow_dismiss_update_popup=False,
+        )
         if guard is not None:
             return guard
 
@@ -828,7 +854,14 @@ class TouchRecoveryService:
         home_error: Optional[str] = None
         try:
             before_home = self.capture_frame(udid, prefer_stream=use_stream)
-            guard = self.run_screen_guard(udid, before_home["bytes"], stage="step2_home")
+            guard = self.run_screen_guard(
+                udid,
+                before_home["bytes"],
+                stage="step2_home",
+                source=str(before_home.get("source") or "unknown"),
+                prefer_stream=use_stream,
+                allow_dismiss_update_popup=False,
+            )
             if guard is not None:
                 return guard
 
@@ -953,7 +986,14 @@ class TouchRecoveryService:
             step3_ran = True
             with suppress(Exception):
                 pre_step3 = self.capture_frame(udid, prefer_stream=use_stream)
-                guard = self.run_screen_guard(udid, pre_step3["bytes"], stage="step3_restart")
+                guard = self.run_screen_guard(
+                    udid,
+                    pre_step3["bytes"],
+                    stage="step3_restart",
+                    source=str(pre_step3.get("source") or "unknown"),
+                    prefer_stream=use_stream,
+                    allow_dismiss_update_popup=False,
+                )
                 if guard is not None:
                     return guard
 
@@ -1149,3 +1189,8 @@ class TouchRecoveryService:
 
 
 touch_recovery_service = TouchRecoveryService()
+
+
+def register_screen_guard_hook(hook: Optional[ScreenGuardHook]) -> None:
+    """Register the TASK-2 screen guard precheck hook on the global recovery service."""
+    touch_recovery_service.register_screen_guard_hook(hook)
