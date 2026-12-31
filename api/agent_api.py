@@ -929,6 +929,9 @@ def agent_find(udid: str):
     source = str(body.get("source") or "auto").strip().lower()
     do_tap = _as_bool(body.get("tap"), False)
     include_image = _as_bool(body.get("include_image"), do_tap)
+    offset_x = _as_float(body.get("offset_x"), 0.0, lo=-1.0, hi=1.0)
+    offset_y = _as_float(body.get("offset_y"), 0.0, lo=-1.0, hi=1.0)
+    auto_icon_offset = _as_bool(body.get("auto_icon_offset"), True)
     max_dim = _as_int(body.get("max_dim") if "max_dim" in body else body.get("compress"), 900, lo=0, hi=4096)
     quality = _as_int(body.get("quality"), 82, lo=30, hi=95)
     grid = _as_bool(body.get("grid"), False)
@@ -981,13 +984,30 @@ def agent_find(udid: str):
                 })
             return resp_g
 
-    found_res = ocr_service.find_text(raw, query, exact=exact, regex=regex, region=region, level=level)
-    resp: Dict[str, Any] = {"ok": True, "source": shot_source, "tapped": False, **found_res}
+    found_res = _find_with_items(raw, query, exact=exact, regex=regex, region=region, level=level)
+    resp: Dict[str, Any] = {
+        "ok": True,
+        "source": shot_source,
+        "tapped": False,
+        **{k: v for k, v in found_res.items() if k != "items"},
+    }
 
     if found_res["found"] and do_tap:
         best = found_res["best"]
+        tap_plan = _resolve_find_tap_point(
+            best,
+            found_res.get("items"),
+            do_tap=True,
+            offset_x=offset_x,
+            offset_y=offset_y,
+            auto_icon_offset=auto_icon_offset,
+        )
+        resp["tap_adjusted"] = tap_plan["tap_adjusted"]
+        resp["tap_offset"] = tap_plan["tap_offset"]
+        resp["original_point"] = tap_plan["original_point"]
+        resp["tap_point"] = {"nx": tap_plan["nx"], "ny": tap_plan["ny"]}
         tc = _run_tap_check(
-            udid, dev, {"nx": best["cx"], "ny": best["cy"]},
+            udid, dev, {"nx": tap_plan["nx"], "ny": tap_plan["ny"]},
             prefer_stream=prefer_stream,
             wait_s=_as_float(body.get("wait"), 0.6, lo=0.1, hi=5.0),
             threshold=_as_float(body.get("threshold"), 0.6, lo=0.0, hi=100.0),
@@ -1024,6 +1044,121 @@ def agent_find(udid: str):
     return resp
 
 
+def _attach_text_items(res: Dict[str, Any], raw: bytes, level: str) -> Dict[str, Any]:
+    """Attach the full OCR item list to a find_text result so callers can inspect layout."""
+    if res.get("items") is not None:
+        return res
+    try:
+        full = ocr_service.run_ocr(raw, level=level)
+        res["items"] = full.get("items") or []
+    except Exception:
+        res["items"] = []
+    return res
+
+
+def _find_with_items(
+    raw: bytes,
+    query: str,
+    *,
+    exact: bool,
+    regex: bool,
+    region: Optional[Tuple[float, float, float, float]],
+    level: str,
+) -> Dict[str, Any]:
+    try:
+        res = ocr_service.find_text(
+            raw, query, exact=exact, regex=regex, region=region, level=level, include_items=True
+        )
+    except TypeError:
+        # Test doubles and older signatures may not know include_items.
+        res = ocr_service.find_text(raw, query, exact=exact, regex=regex, region=region, level=level)
+    if res.get("found"):
+        return _attach_text_items(res, raw, level)
+    return res
+
+
+def _looks_like_home_icon_label(best: Dict[str, Any], items: list) -> bool:
+    """High-confidence home-screen icon-label heuristic (avoids in-app buttons/list rows).
+
+    Requires: short/narrow/small label not near the very top, no other OCR text
+    directly above it (where the icon sits), and at least 3 aligned peer labels
+    on the same row (themselves short/narrow with clear space above).
+    """
+    if not best:
+        return False
+    cx = float(best.get("cx") or 0.0)
+    cy = float(best.get("cy") or 0.0)
+    w = float(best.get("w") or 1.0)
+    h = float(best.get("h") or 1.0)
+    if len(str(best.get("text") or "").strip()) > 12:
+        return False
+    if w > 0.24 or h > 0.045 or cy < 0.14:
+        return False
+    others = [it for it in (items or []) if it is not best]
+
+    def _blocked_above(cxx: float, cyy: float) -> bool:
+        x0, x1 = cxx - 0.06, cxx + 0.06
+        y0, y1 = cyy - 0.10, cyy - 0.01
+        for it in others:
+            icx = float(it.get("cx") or -1.0)
+            icy = float(it.get("cy") or -1.0)
+            if x0 <= icx <= x1 and y0 <= icy <= y1:
+                return True
+        return False
+
+    if _blocked_above(cx, cy):
+        return False
+
+    def _is_label_shape(it: Dict[str, Any]) -> bool:
+        return (
+            len(str(it.get("text") or "").strip()) <= 12
+            and float(it.get("w") or 1.0) <= 0.24
+            and float(it.get("h") or 1.0) <= 0.045
+        )
+
+    peers = 0
+    for it in others:
+        if not _is_label_shape(it):
+            continue
+        if abs(float(it.get("cy") or -1.0) - cy) < 0.015 and abs(float(it.get("cx") or 0.0) - cx) > 0.04:
+            if not _blocked_above(float(it.get("cx") or 0.0), float(it.get("cy") or 0.0)):
+                peers += 1
+    return peers >= 2
+
+
+def _resolve_find_tap_point(
+    best: Dict[str, Any],
+    items: Optional[list],
+    *,
+    do_tap: bool,
+    offset_x: float,
+    offset_y: float,
+    auto_icon_offset: bool,
+) -> Dict[str, Any]:
+    """Compute the effective tap point for an OCR text hit, with icon-label auto-shift."""
+    cx = float(best.get("cx") or 0.5)
+    cy = float(best.get("cy") or 0.5)
+    tx, ty = cx, cy
+    adjusted = False
+    if do_tap:
+        if float(offset_x) != 0.0 or float(offset_y) != 0.0:
+            tx = cx + float(offset_x)
+            ty = cy + float(offset_y)
+            adjusted = True
+        elif auto_icon_offset and items and _looks_like_home_icon_label(best, items):
+            ty = max(0.02, cy - 0.055)
+            adjusted = True
+    tx = max(0.01, min(0.99, tx))
+    ty = max(0.01, min(0.99, ty))
+    return {
+        "nx": round(tx, 4),
+        "ny": round(ty, 4),
+        "tap_adjusted": bool(adjusted),
+        "tap_offset": {"dx": round(tx - cx, 4), "dy": round(ty - cy, 4)},
+        "original_point": {"nx": round(cx, 4), "ny": round(cy, 4)},
+    }
+
+
 def _wait_for_text(
     udid: str,
     query: str,
@@ -1036,6 +1171,7 @@ def _wait_for_text(
     regex: bool = False,
     absent: bool = False,
     level: str = "accurate",
+    with_items: bool = False,
 ) -> Tuple[bool, Optional[Dict[str, Any]], bytes, str, int]:
     deadline = time.monotonic() + max(0.2, min(15.0, timeout))
     attempts = 0
@@ -1054,7 +1190,11 @@ def _wait_for_text(
             last_match = res.get("best")
         else:
             if res["found"]:
-                return True, res.get("best"), last_raw, last_src, attempts
+                best = res.get("best")
+                if with_items and best is not None:
+                    _attach_text_items(res, last_raw, level)
+                    best = {**best, "_items": res.get("items") or []}
+                return True, best, last_raw, last_src, attempts
         if time.monotonic() >= deadline:
             return False, last_match, last_raw, last_src, attempts
         time.sleep(max(0.15, min(2.0, interval)))
@@ -1162,6 +1302,7 @@ def _exec_batch_step(
             exact=_as_bool(step.get("exact"), False),
             regex=_as_bool(step.get("regex"), False),
             level=str(step.get("level") or "accurate"),
+            with_items=True,
         )
         if not ok or not best:
             if optional:
@@ -1180,8 +1321,28 @@ def _exec_batch_step(
         )
         if guard is not None:
             return {"_guard_halt": _public_guard_dict(guard), "query": query, "attempts": attempts}, f_raw, src
-        tap_res = ios_control_service.tap(udid, {"nx": best["cx"], "ny": best["cy"]})
-        return {"found": True, "tapped": True, "query": query, "best": best, "tap": tap_res, "attempts": attempts}, None, src
+        tap_plan = _resolve_find_tap_point(
+            best,
+            best.get("_items"),
+            do_tap=True,
+            offset_x=_as_float(step.get("offset_x"), 0.0, lo=-1.0, hi=1.0),
+            offset_y=_as_float(step.get("offset_y"), 0.0, lo=-1.0, hi=1.0),
+            auto_icon_offset=_as_bool(step.get("auto_icon_offset"), True),
+        )
+        tap_res = ios_control_service.tap(udid, {"nx": tap_plan["nx"], "ny": tap_plan["ny"]})
+        best_pub = {k: v for k, v in best.items() if not str(k).startswith("_")}
+        return {
+            "found": True,
+            "tapped": True,
+            "query": query,
+            "best": best_pub,
+            "tap": tap_res,
+            "attempts": attempts,
+            "tap_adjusted": tap_plan["tap_adjusted"],
+            "tap_offset": tap_plan["tap_offset"],
+            "original_point": tap_plan["original_point"],
+            "tap_point": {"nx": tap_plan["nx"], "ny": tap_plan["ny"]},
+        }, None, src
     if action == "wait_changed":
         region = _parse_rect_param(step.get("region"), "region")
         threshold = _as_float(step.get("threshold"), 0.6, lo=0.0, hi=100.0)
@@ -1230,10 +1391,14 @@ def agent_batch(udid: str):
 
     source = str(body.get("source") or "auto").strip().lower()
     wait_stable = _as_bool(body.get("wait_stable"), False)
-    stable_timeout = _as_float(body.get("stable_timeout"), 2.0, lo=0.2, hi=2.5)
+    stable_timeout = _as_float(body.get("stable_timeout"), 2.0, lo=0.2, hi=5.0)
     step_delay = _as_float(body.get("step_delay"), 0.35, lo=0.0, hi=3.0)
     stop_on_error = _as_bool(body.get("stop_on_error"), True)
     include_final_image = _as_bool(body.get("include_final_image"), True)
+    step_images_mode = str(body.get("step_images") or "none").strip().lower()
+    if step_images_mode not in ("none", "failed", "all"):
+        raise AppError(ErrorCode.BAD_REQUEST, "Invalid step_images (expected none/failed/all)")
+    step_images_max_dim = _as_int(body.get("step_images_max_dim"), 480, lo=64, hi=1600)
     max_dim = _as_int(body.get("max_dim") if "max_dim" in body else body.get("compress"), 900, lo=0, hi=4096)
     quality = _as_int(body.get("quality"), 82, lo=30, hi=95)
     grid = _as_bool(body.get("grid"), False)
@@ -1385,7 +1550,9 @@ def agent_batch(udid: str):
                 na = str(steps[idx + 1].get("action") or steps[idx + 1].get("cmd") or "").strip().lower().replace("-", "_")
                 next_is_cond = na in ("wait_text", "wait_changed", "wait_stable")
             if idx < len(steps) - 1 and action_name not in ("sleep", "wait_stable", "wait_text", "wait_changed") and not next_is_cond:
-                if wait_stable:
+                eff_wait_stable = _as_bool(step.get("wait_stable"), wait_stable)
+                eff_step_delay = _as_float(step.get("step_delay"), step_delay, lo=0.0, hi=3.0)
+                if eff_wait_stable:
                     s_raw, s_src, stable, diff = _wait_for_stable_frame(
                         udid, prefer_stream=prefer_stream, timeout=stable_timeout
                     )
@@ -1393,8 +1560,8 @@ def agent_batch(udid: str):
                     last_source = s_src
                     entry["stable"] = stable
                     entry["diff_score"] = diff
-                elif step_delay > 0:
-                    time.sleep(step_delay)
+                elif eff_step_delay > 0:
+                    time.sleep(eff_step_delay)
             results.append(entry)
         except Exception as exc:  # noqa: BLE001
             all_ok = False
@@ -1404,6 +1571,21 @@ def agent_batch(udid: str):
             results.append({"index": idx, "action": action_name, "ok": False, "error": msg})
             if stop_on_error:
                 break
+
+    if step_images_mode != "none":
+        for entry in results:
+            ok_step = bool(entry.get("ok"))
+            if step_images_mode == "failed" and ok_step:
+                continue
+            with suppress(Exception):
+                shot = ios_control_service.screenshot(udid, as_base64=False, prefer_stream=prefer_stream)
+                raw_img = shot["bytes"]
+                if raw_img:
+                    img_bytes, img_sz, _orig = _encode_processed_frame(
+                        raw_img, max_dim=step_images_max_dim, quality=min(quality, 80)
+                    )
+                    entry["image"] = to_data_url(img_bytes, "image/jpeg")
+                    entry["image_size"] = list(img_sz)
 
     resp: Dict[str, Any] = {
         "ok": all_ok,
@@ -1562,22 +1744,35 @@ def agent_text(udid: str):
     send_body = {**body, "method": eff_method, "paste_delay": paste_delay}
     res = dict(ios_control_service.input_text(udid, send_body))
 
+    sent_zero = bool(text) and res.get("sent") == 0
+
+    verify_ran = False
     if verify and before_raw is not None:
+        verify_ran = True
         attempts = 1 if eff_method == "paste" else 0
         changed = False
         diff_score = 0.0
         changed_pct = 0.0
+        local_changed_pct: Optional[float] = None
         after_raw: Optional[bytes] = None
 
         def _check_once() -> None:
-            nonlocal changed, diff_score, changed_pct, after_raw
+            nonlocal changed, diff_score, changed_pct, local_changed_pct, after_raw
             time.sleep(verify_wait)
             with suppress(Exception):
                 after_raw = ios_control_service.screenshot(udid, as_base64=False, prefer_stream=prefer_stream)["bytes"]
-                m = image_diff_metrics(before_raw, after_raw, threshold=0.3, pixel_pct_threshold=0.4, local_pct_threshold=999.0)
+                # Sensitive thresholds tuned for text input; local diff stays enabled.
+                m = image_diff_metrics(
+                    before_raw, after_raw,
+                    tap_xy=(0.5, 0.5),
+                    threshold=0.15,
+                    pixel_pct_threshold=0.25,
+                    local_pct_threshold=0.8,
+                )
                 changed = bool(m["changed"])
                 diff_score = float(m["diff_score"])
                 changed_pct = float(m["changed_pct"])
+                local_changed_pct = m["local_changed_pct"]
 
         _check_once()
 
@@ -1607,6 +1802,7 @@ def agent_text(udid: str):
             "changed": changed,
             "diff_score": diff_score,
             "changed_pct": changed_pct,
+            "local_changed_pct": local_changed_pct,
             "ocr_matched": ocr_matched,
         })
         if eff_method == "paste":
@@ -1614,6 +1810,22 @@ def agent_text(udid: str):
             res["paste_attempts"] = attempts
         if fallback_used:
             res["fallback_used"] = fallback_used
+
+    # Never report success when nothing verifiably reached the device input field.
+    if sent_zero:
+        res.update({
+            "ok": False,
+            "verified": False,
+            "status": "type_failed",
+            "reason": "HID 固件报告发送字符数为 0，字未进入输入框，请确认蓝牙连接与输入焦点",
+        })
+    elif verify_ran and not res.get("verified"):
+        res.update({
+            "ok": False,
+            "verified": False,
+            "status": "paste_unverified" if eff_method == "paste" else "input_unverified",
+            "reason": "输入前后画面无变化，字未进入输入框，请确认焦点/剪贴板同步",
+        })
 
     if body.get("enter"):
         ios_control_service.key(udid, "enter")

@@ -207,6 +207,7 @@ def find_text(
     region: Optional[Tuple[float, float, float, float]] = None,
     level: str = "accurate",
     languages: Optional[List[str]] = None,
+    include_items: bool = False,
 ) -> Dict[str, Any]:
     """Locate text elements matching ``query`` and return ranked normalized 0..1 coords."""
     q = str(query or "").strip()
@@ -220,7 +221,7 @@ def find_text(
             ranked.append((score, item))
     ranked.sort(key=lambda pair: pair[0])
     matches = [item for _, item in ranked]
-    return {
+    out = {
         "found": bool(matches),
         "query": q,
         "count": len(matches),
@@ -230,3 +231,6 @@ def find_text(
         "level": ocr["level"],
         "elapsed_ms": ocr["elapsed_ms"],
     }
+    if include_items:
+        out["items"] = ocr["items"]
+    return out

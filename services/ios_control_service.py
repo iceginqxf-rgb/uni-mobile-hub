@@ -136,7 +136,7 @@ class IOSControlService:
             return False, None
 
     @staticmethod
-    def _guard_zero_wda_fallback(udid: str) -> None:
+    def _guard_zero_wda_fallback(udid: str, action: str = "") -> None:
         dev = state.get_device(udid)
         has_wda = bool(dev and getattr(dev, "local_wda_port", None))
         if (
@@ -159,10 +159,22 @@ class IOSControlService:
                     {"hid": st},
                 )
             raise AppError(
-                ErrorCode.INTERNAL_ERROR,
-                "ESP32-HID 控制失败，请重试",
+                ErrorCode.BAD_REQUEST,
+                f"Zero-WDA/HID 模式不支持操作: {action or 'unknown'}",
                 {"hid": st},
             )
+
+    @classmethod
+    def _try_hid_edge_swipe_back(cls, udid: str) -> bool:
+        """iOS has no back key; the system back gesture is a rightward swipe from the left edge."""
+        orient = cls._effective_hid_orientation(udid, {})
+        hx1, hy1 = transform_hid_xy(0.02, 0.50, orient)
+        hx2, hy2 = transform_hid_xy(0.78, 0.50, orient)
+        handled, _ = cls._try_hid(
+            udid,
+            lambda c: c.swipe(hx1, hy1, hx2, hy2, duration_ms=250),
+        )
+        return handled
 
     def _resolve_normalized_point(self, udid: str, body: dict, xk: str, yk: str) -> Tuple[float, float]:
         """Resolve normalized (0..1, 0..1) coords without calling WDA."""
@@ -499,22 +511,37 @@ class IOSControlService:
         dev = state.get_device(udid)
         has_wda = bool(dev and getattr(dev, "local_wda_port", None))
         paste_via = ""
+        clipboard_method: Optional[str] = None
+        clipboard_error: Optional[str] = None
+        clipboard_verified: Optional[bool] = None
         if has_wda:
             try:
                 get_adapter().controller(udid).set_pasteboard(text)
                 paste_via = "hid_wda_paste"
+                clipboard_method = "wda_pasteboard"
+                clipboard_verified = True
             except Exception as exc:
+                clipboard_error = f"set_pasteboard: {exc.__class__.__name__}: {exc}"
                 _log.info("WDA pasteboard unavailable for %s (%s); trying host clipboard", udid[:8], exc)
         if not paste_via and set_host_clipboard(text):
             time.sleep(max(0.1, min(3.0, float(paste_delay))))
             paste_via = "hid_host_paste"
+            clipboard_method = "host_clipboard"
+            # Universal Clipboard sync to the phone is async and unverifiable from the host.
+            clipboard_verified = False
         if not paste_via:
             return None
         handled, _ = cls._try_hid(udid, lambda c: c.key("paste"))
         if handled:
             if not skip_sync and sync_service.get_slaves(udid):
                 sync_service.fanout(udid, "input_text", {"text": text})
-            return {"length": len(text), "via": paste_via}
+            return {
+                "length": len(text),
+                "via": paste_via,
+                "clipboard_method": clipboard_method,
+                "clipboard_error": clipboard_error,
+                "clipboard_verified": clipboard_verified,
+            }
         return None
 
     @classmethod
@@ -530,19 +557,29 @@ class IOSControlService:
                     return res
             else:
                 if is_pure_ascii_hid(text):
-                    handled, _ = cls._try_hid(udid, lambda c: c.input_text(text))
+                    handled, hid_res = cls._try_hid(udid, lambda c: c.input_text(text))
                     if handled:
                         if not skip_sync and sync_service.get_slaves(udid):
                             sync_service.fanout(udid, "input_text", {"text": text})
-                        return {"length": len(text), "via": "hid"}
+                        out = {"length": len(text), "via": "hid"}
+                        if isinstance(hid_res, dict):
+                            out["sent"] = hid_res.get("sent")
+                            out["expected"] = hid_res.get("expected")
+                            out["partial"] = bool(hid_res.get("partial"))
+                        return out
                 else:
                     pinyin = text_to_pinyin_keystrokes(text)
                     if pinyin:
-                        handled, _ = cls._try_hid(udid, lambda c: c.input_text(pinyin))
+                        handled, hid_res = cls._try_hid(udid, lambda c: c.input_text(pinyin))
                         if handled:
                             if not skip_sync and sync_service.get_slaves(udid):
                                 sync_service.fanout(udid, "input_text", {"text": text})
-                            return {"length": len(text), "via": "hid_pinyin", "pinyin": pinyin}
+                            out = {"length": len(text), "via": "hid_pinyin", "pinyin": pinyin}
+                            if isinstance(hid_res, dict):
+                                out["sent"] = hid_res.get("sent")
+                                out["expected"] = hid_res.get("expected")
+                                out["partial"] = bool(hid_res.get("partial"))
+                            return out
                     res = cls._paste_via_hid(udid, text, skip_sync=skip_sync)
                     if res is not None:
                         return res
@@ -569,15 +606,21 @@ class IOSControlService:
     @classmethod
     def key(cls, udid: str, name: str, *, skip_sync: bool = False) -> dict:
         name = (name or "").strip().lower()
-        if name in cls._HID_KEYS and esp32_hid_registry.should_use_hid(udid):
-            hid_name = "menu" if name == "home" else name
-            handled, _ = cls._try_hid(udid, lambda c: c.key(hid_name))
-            if handled:
-                if not skip_sync and sync_service.get_slaves(udid):
-                    sync_service.fanout(udid, "key", {"name": name})
-                return {"key": name, "via": "hid"}
+        if esp32_hid_registry.should_use_hid(udid):
+            if name in cls._HID_KEYS:
+                hid_name = "menu" if name == "home" else name
+                handled, _ = cls._try_hid(udid, lambda c: c.key(hid_name))
+                if handled:
+                    if not skip_sync and sync_service.get_slaves(udid):
+                        sync_service.fanout(udid, "key", {"name": name})
+                    return {"key": name, "via": "hid"}
+            elif name == "back":
+                if cls._try_hid_edge_swipe_back(udid):
+                    if not skip_sync and sync_service.get_slaves(udid):
+                        sync_service.fanout(udid, "key", {"name": name})
+                    return {"ok": True, "method": "hid_edge_swipe", "key": "back"}
         if name in cls._NAV_KEYS:
-            cls._guard_zero_wda_fallback(udid)
+            cls._guard_zero_wda_fallback(udid, action=f"key:{name}")
             get_adapter().controller(udid).press_button(name)
             if not skip_sync and sync_service.get_slaves(udid):
                 sync_service.fanout(udid, "key", {"name": name})
@@ -586,7 +629,7 @@ class IOSControlService:
         if ch is None:
             raise AppError(ErrorCode.BAD_REQUEST,
                            f"unknown key '{name}' (backspace/enter/tab/space/back/home/recent)")
-        cls._guard_zero_wda_fallback(udid)
+        cls._guard_zero_wda_fallback(udid, action=f"key:{name}")
         get_adapter().controller(udid).input_text(ch)
         if not skip_sync and sync_service.get_slaves(udid):
             sync_service.fanout(udid, "key", {"name": name})
@@ -618,14 +661,20 @@ class IOSControlService:
                     if not skip_sync and sync_service.get_slaves(udid):
                         sync_service.fanout(udid, "button", {"name": name})
                     return {"button": name, "via": "hid"}
-            hid_key = cls._HID_BUTTON_MAP.get(name)
-            if hid_key is not None:
-                handled, _ = cls._try_hid(udid, lambda c: c.key(hid_key))
-                if handled:
+            if name == "back":
+                if cls._try_hid_edge_swipe_back(udid):
                     if not skip_sync and sync_service.get_slaves(udid):
                         sync_service.fanout(udid, "button", {"name": name})
-                    return {"button": name, "via": "hid"}
-        cls._guard_zero_wda_fallback(udid)
+                    return {"ok": True, "method": "hid_edge_swipe", "key": "back", "button": "back"}
+            else:
+                hid_key = cls._HID_BUTTON_MAP.get(name)
+                if hid_key is not None:
+                    handled, _ = cls._try_hid(udid, lambda c: c.key(hid_key))
+                    if handled:
+                        if not skip_sync and sync_service.get_slaves(udid):
+                            sync_service.fanout(udid, "button", {"name": name})
+                        return {"button": name, "via": "hid"}
+        cls._guard_zero_wda_fallback(udid, action=f"button:{name}")
         controller = get_adapter().controller(udid)
         if name == "home":
             controller.home()
